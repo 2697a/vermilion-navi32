@@ -2138,6 +2138,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_simd); sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_fast);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_nt);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_fast);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_timeout_skip); sysctl_register_oid(&sysctl__debug_nvaccel_iop_timeout_skipped);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
 #ifdef PHX_FB
