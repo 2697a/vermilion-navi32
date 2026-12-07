@@ -1228,6 +1228,10 @@ extern int gPhxScan10;   // phxfb.cpp: HUBP0 scans ARGB2101010 (10-bit HDR)
 static int gIopSse = 1;   // debug.nvaccel_iop_sse (navi32 2026-11-24: on by default - 13.5 ms -> 6.9 ms per 1440p frame, no fault in use)
 static int gIopCopyFast = 1;   // debug.nvaccel_iop_copy_nt (b171): 1 = whole-frame NT copy, 0 = per-row SSE as b170
 static SInt64 gCntIopCopyFast;
+static int gIopTimeoutSkip = 1;   // debug.nvaccel_iop_timeout_skip (b172): 1 = a copy whose composite overran the 100 ms wait keeps the previous picture, 0 = copy anyway as before
+static const SInt32 kIopTimeoutStreakMax = 5;   // consecutive overruns after which frames are copied anyway (a hung GPU must not freeze the panel)
+static SInt32 gIopTimeoutStreak;
+static SInt64 gCntIopTimeoutSkip;
 
 // One row of a copied frame in 64-byte steps: SSE4.1 streaming loads (movntdqa) and non-temporal stores (movntdq).
 // Some of WindowServer's display surfaces are write-combined, and plain loads read those at ~0.5 GB/s: a frame from
@@ -1472,7 +1476,7 @@ static void nvAccelIopHome(IOService *fb, unsigned head);
 // the last two inside the band where the junk shows); debug.nvaccel_h1trace reads them; debug.nvaccel_h1dump_at=k keeps
 // the k-th recorded copy's whole source frame for debug.nvaccel_h1dump (debug.phxshot's format, raw source pixels).
 // Paths: 1 empty, 3 flipped (no copy), 4 copy not ready (previous picture kept), 5 copied from the IOSurface,
-// 6 copied from our VRAM resource.
+// 6 copied from our VRAM resource, 7 wait timed out (previous picture kept).
 struct H1Rec { uint64_t us; uint32_t path, sid, w, h, pitch, fmt, ready, sig[3]; };
 static constexpr unsigned kH1Max = 512, kH1DumpMax = 16u << 20;
 static H1Rec gH1Rec[kH1Max];
@@ -1567,7 +1571,19 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         // stale, one-colour buffer on the panel every other frame: full-screen flicker, 5 of 40 flicker recordings
         // (1.13-1.14.1), nvaccel_iop_blank about half of every copied frame, never on machines whose frames all flip.
         // Such a frame now keeps the previous picture on the panel instead.
-        nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
+        // a copied frame is read here, so its GPU work must be done first. Live-resize storms push WindowServer's
+        // composites to 60-100 ms (present-trace, 2026-12-07: one overran the 100 ms wait, and the copy that followed
+        // read the surface mid-write - one torn, mosaic frame on the panel). Such a frame now keeps the previous
+        // picture instead, for at most kIopTimeoutStreakMax in a row; past that the GPU is presumed hung and frames
+        // are copied anyway, as before, so a dead GPU cannot freeze the panel.
+        if (nvSurfWaitReady(s->getSurfaceID())) {
+            __atomic_store_n(&gIopTimeoutStreak, 0, __ATOMIC_RELAXED);
+        } else if (gIopTimeoutSkip && __atomic_load_n(&gIopTimeoutStreak, __ATOMIC_RELAXED) < kIopTimeoutStreakMax) {
+            __atomic_add_fetch(&gIopTimeoutStreak, 1, __ATOMIC_RELAXED);
+            OSAddAtomic64(1, &gCntIopTimeoutSkip);
+            h1Rec(head, 7, s, (unsigned)s->getWidth(), (unsigned)s->getHeight(), (unsigned)s->getBytesPerRow(), s->getPixelFormat(), 0, nullptr);
+            return kIOReturnSuccess;
+        }
         if (head == 1 && gH1CopyDelayUs > 0 && gH1CopyDelayUs <= 100000) IOSleep((unsigned)gH1CopyDelayUs / 1000 + 1);
         if (!nvAccelSurfCopyReady(s, head)) {
             h1Rec(head, 4, s, (unsigned)s->getWidth(), (unsigned)s->getHeight(), (unsigned)s->getBytesPerRow(), s->getPixelFormat(), 0, nullptr);
@@ -1900,6 +1916,8 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scale_simd, CTLFLAG_RW | CTLFLAG_LOCKED
 NVACCEL_CNT(nvaccel_iop_scale_fast,   gCntIopScaleFast,   "K7: frames copied by the pavgb/pshufb 3:2 kernel");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_nt, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyFast, 0, "b171: 1 = 1:1 frames copy through the whole-frame movntdqa/movntdq kernel, 0 = per-row SSE as b170");
 NVACCEL_CNT(nvaccel_iop_copy_fast,    gCntIopCopyFast,    "b171: frames copied by the whole-frame NT kernel");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_timeout_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopTimeoutSkip, 0, "b172: 1 = a copy whose composite overran the 100 ms wait keeps the previous picture (5 in a row at most), 0 = copy anyway as before");
+NVACCEL_CNT(nvaccel_iop_timeout_skipped, gCntIopTimeoutSkip, "b172: frames kept on the panel because the composite overran the 100 ms wait");
 NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: microseconds to read one frame's source");
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
 NVACCEL_CNT(nvaccel_iop_copy_us_max,  gIopCopyUsMax,      "the slowest copied frame, microseconds");
@@ -2058,7 +2076,7 @@ static int nvaccel_h1trace_sysctl SYSCTL_HANDLER_ARGS {
     const unsigned cap = 96 * kH1Max + 128;
     char *b = (char *)IOMalloc(cap);
     if (!b) return ENOMEM;
-    int o = snprintf(b, cap, "n %u of %d (path 1 empty 3 flip 4 notready 5 surf-copy 6 res-copy)\n", n, (int)gH1Want);
+    int o = snprintf(b, cap, "n %u of %d (path 1 empty 3 flip 4 notready 5 surf-copy 6 res-copy 7 wait-timeout)\n", n, (int)gH1Want);
     for (unsigned i = 0; i < n && o < (int)cap - 100; i++) {
         const H1Rec &r = gH1Rec[i];
         o += snprintf(b + o, cap - (unsigned)o, "%u %llu %u 0x%x %ux%u %u 0x%08x %u %08x %08x %08x\n", i, (unsigned long long)r.us, r.path, r.sid,
