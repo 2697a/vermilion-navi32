@@ -1226,6 +1226,8 @@ static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 #include "phxhead.h"     // bgraTo2101010
 extern int gPhxScan10;   // phxfb.cpp: HUBP0 scans ARGB2101010 (10-bit HDR)
 static int gIopSse = 1;   // debug.nvaccel_iop_sse (navi32 2026-11-24: on by default - 13.5 ms -> 6.9 ms per 1440p frame, no fault in use)
+static int gIopCopyFast = 1;   // debug.nvaccel_iop_copy_nt (b171): 1 = whole-frame NT copy, 0 = per-row SSE as b170
+static SInt64 gCntIopCopyFast;
 
 // One row of a copied frame in 64-byte steps: SSE4.1 streaming loads (movntdqa) and non-temporal stores (movntdq).
 // Some of WindowServer's display surfaces are write-combined, and plain loads read those at ~0.5 GB/s: a frame from
@@ -1280,6 +1282,44 @@ static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, bool l1
         "movdqa 0(%0), %%xmm0\n\t" "movdqa 16(%0), %%xmm1\n\t" "movdqa 32(%0), %%xmm2\n\t" "movdqa 48(%0), %%xmm3\n\t"
         "movdqa 64(%0), %%xmm4\n\t" "movdqa 80(%0), %%xmm5\n\t" "movdqa 96(%0), %%xmm6\n\t" "movdqa 112(%0), %%xmm7\n\t"
         "movdqa 128(%0), %%xmm8\n\t" "movdqa 144(%0), %%xmm9\n\t"
+        : : "r"(save) : "memory");
+}
+// 1:1 present copy (b171): the whole frame in one asm block - movntdqa loads, movntdq stores, 128-byte steps,
+// prefetchnta two lines ahead, and eight XMM registers saved once per frame instead of once per row (nvIopRowSSE
+// pays ten each way per row). Rows walk their own strides; the one sfence before the flip commit stays in the
+// caller. Same reasoning as nvIopRowSSE: streaming loads for write-combined surfaces, non-temporal stores so the
+// frame is in DRAM before the panel scans it. The 10-bit HDR paths keep the per-row code.
+// Caller gate: 8-bit BGRA (l10r and widen off), src and dst 16-byte aligned, row pitch and spr/dpr word-aligned,
+// row bytes a multiple of 128.
+static void nvIopCopyFrameNT(const void *src, unsigned long sprB, void *dst, unsigned long dprB,
+                             unsigned rows, unsigned long rowBytes)
+{
+    uint8_t save[128] __attribute__((aligned(16)));
+    unsigned long n = rowBytes, r = rows, rb = rowBytes;   // rb is re-read every row: read-write so it cannot share n's register
+    const long sdelta = (long)sprB - (long)rowBytes, ddelta = (long)dprB - (long)rowBytes;
+    __asm__ __volatile__(
+        "movdqa %%xmm0, 0(%0)\n\t" "movdqa %%xmm1, 16(%0)\n\t" "movdqa %%xmm2, 32(%0)\n\t" "movdqa %%xmm3, 48(%0)\n\t"
+        "movdqa %%xmm4, 64(%0)\n\t" "movdqa %%xmm5, 80(%0)\n\t" "movdqa %%xmm6, 96(%0)\n\t" "movdqa %%xmm7, 112(%0)\n\t"
+        : : "r"(save) : "memory");
+    __asm__ __volatile__(
+        "1:\n\t"
+        "mov %[rb], %[n]\n\t"
+        "2:\n\t"
+        "prefetchnta 256(%[s])\n\t"
+        "prefetchnta 320(%[s])\n\t"
+        "movntdqa 0(%[s]), %%xmm0\n\t" "movntdqa 16(%[s]), %%xmm1\n\t" "movntdqa 32(%[s]), %%xmm2\n\t" "movntdqa 48(%[s]), %%xmm3\n\t"
+        "movntdqa 64(%[s]), %%xmm4\n\t" "movntdqa 80(%[s]), %%xmm5\n\t" "movntdqa 96(%[s]), %%xmm6\n\t" "movntdqa 112(%[s]), %%xmm7\n\t"
+        "movntdq %%xmm0, 0(%[d])\n\t" "movntdq %%xmm1, 16(%[d])\n\t" "movntdq %%xmm2, 32(%[d])\n\t" "movntdq %%xmm3, 48(%[d])\n\t"
+        "movntdq %%xmm4, 64(%[d])\n\t" "movntdq %%xmm5, 80(%[d])\n\t" "movntdq %%xmm6, 96(%[d])\n\t" "movntdq %%xmm7, 112(%[d])\n\t"
+        "add $128, %[s]\n\t" "add $128, %[d]\n\t" "sub $128, %[n]\n\t" "jnz 2b\n\t"
+        "add %[sd], %[s]\n\t" "add %[dd], %[d]\n\t"
+        "dec %[r]\n\t" "jnz 1b\n\t"
+        : [s] "+r"(src), [d] "+r"(dst), [n] "+r"(n), [r] "+r"(r), [rb] "+r"(rb)
+        : [sd] "r"(sdelta), [dd] "r"(ddelta)
+        : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7");
+    __asm__ __volatile__(
+        "movdqa 0(%0), %%xmm0\n\t" "movdqa 16(%0), %%xmm1\n\t" "movdqa 32(%0), %%xmm2\n\t" "movdqa 48(%0), %%xmm3\n\t"
+        "movdqa 64(%0), %%xmm4\n\t" "movdqa 80(%0), %%xmm5\n\t" "movdqa 96(%0), %%xmm6\n\t" "movdqa 112(%0), %%xmm7\n\t"
         : : "r"(save) : "memory");
 }
 // 3:2 exact scale: the source is exactly 3/2 x the scanout (a 4K composite surface onto the 1440p panel), so both
@@ -1644,6 +1684,11 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         __asm__ __volatile__("sfence" ::: "memory");
         }
     }
+    else if (gIopCopyFast && sse && !l10r && words >= 32 && (words & 31) == 0) {
+        nvIopCopyFrameNT((const void *)src, (unsigned long)pitch, (void *)(uintptr_t)d, (unsigned long)q.pitch,
+                         h, (unsigned long)words * 4);
+        OSAddAtomic64(1, &gCntIopCopyFast);
+    }
     else for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
         volatile unsigned int *dp = d + (unsigned long)y * dpr;
@@ -1853,6 +1898,8 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_bench, CTLFLAG_RW | CTLFLAG_LOCKED, &gI
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_sse, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopSse, 0, "1 = copy frames with SSE4.1 streaming loads (fast from write-combined surfaces), 0 = 8-byte loads (default until proven)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scale_simd, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopScaleSimd, 0, "1 = an exact-3:2 frame copy runs the pavgb/pshufb kernel (at most 1 LSB from the scalar rounding), 0 = the scalar bilinear loop");
 NVACCEL_CNT(nvaccel_iop_scale_fast,   gCntIopScaleFast,   "K7: frames copied by the pavgb/pshufb 3:2 kernel");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_copy_nt, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopCopyFast, 0, "b171: 1 = 1:1 frames copy through the whole-frame movntdqa/movntdq kernel, 0 = per-row SSE as b170");
+NVACCEL_CNT(nvaccel_iop_copy_fast,    gCntIopCopyFast,    "b171: frames copied by the whole-frame NT kernel");
 NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: microseconds to read one frame's source");
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
 NVACCEL_CNT(nvaccel_iop_copy_us_max,  gIopCopyUsMax,      "the slowest copied frame, microseconds");
@@ -2072,6 +2119,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_bench);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_read_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_simd); sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_fast);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_nt);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_fast);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
 #ifdef PHX_FB
