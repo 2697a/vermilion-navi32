@@ -1282,6 +1282,119 @@ static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, bool l1
         "movdqa 128(%0), %%xmm8\n\t" "movdqa 144(%0), %%xmm9\n\t"
         : : "r"(save) : "memory");
 }
+// 3:2 exact scale: the source is exactly 3/2 x the scanout (a 4K composite surface onto the 1440p panel), so both
+// bilinear phases land on 0 or 128 and the scalar loop below degenerates to "take one pixel / average a pair" per
+// axis. This kernel does the averages with pavgb and the stride-3 picks with pshufb: at most 1 LSB from the scalar
+// >>16 rounding, 6.4 ms -> about 2 ms per 1440p frame on the reference machine. Engaged only for the exact 3:2
+// geometry on 8-bit frames with 16-byte rows; every other size keeps the scalar loop.
+// debug.nvaccel_iop_scale_simd=0 forces the scalar loop back (A/B without a rebuild).
+static int gIopScaleSimd = 1;   // debug.nvaccel_iop_scale_simd
+static SInt64 gCntIopScaleFast;
+// Byte masks for one 16-output-pixel group: 24 source pixels are loaded as t0..t5 (six 16-byte vectors, pixels
+// 4i..4i+3 each); even output pixels take t[3k] and odd ones pavgb(t[3k+1], t[3k+2]). The masks pick those dwords
+// into E (even picks) and A/B (odd pairs), 0x80 zeroes a byte.
+static const uint8_t kIopScale3x2[256] __attribute__((aligned(16))) = {
+    0,1,2,3, 12,13,14,15, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,   // 0   E: t0 -> d0 px0, d1 px3
+    0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 8,9,10,11, 0x80,0x80,0x80,0x80,   // 16  E: t1 -> d2 px6
+    0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 4,5,6,7,   // 32  E: t2 -> d3 px9
+    4,5,6,7, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,   // 48  A.lo d0 px1 <- t0.b4..7
+    0x80,0x80,0x80,0x80, 0,1,2,3, 12,13,14,15, 0x80,0x80,0x80,0x80,   // 64  A.lo d1 px3 <- t1.b0..3, d2 px5 <- t1.b12..15
+    0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 8,9,10,11,   // 80  A.lo d3 px7 <- t2.b8..11
+    8,9,10,11, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,   // 96  B.lo d0 px1 <- t0.b8..11
+    0x80,0x80,0x80,0x80, 4,5,6,7, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,   // 112 B.lo d1 px3 <- t1.b4..7
+    0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0,1,2,3, 12,13,14,15,   // 128 B.lo d2 px5 <- t2.b0..3, d3 px7 <- t2.b12..15
+    4,5,6,7, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,   // 144 A.hi d0 px9 <- t3.b4..7
+    0x80,0x80,0x80,0x80, 0,1,2,3, 12,13,14,15, 0x80,0x80,0x80,0x80,   // 160 A.hi d1 px11 <- t4.b0..3, d2 px13 <- t4.b12..15
+    0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 8,9,10,11,   // 176 A.hi d3 px15 <- t5.b8..11
+    8,9,10,11, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,   // 192 B.hi d0 px9 <- t3.b8..11
+    0x80,0x80,0x80,0x80, 4,5,6,7, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,   // 208 B.hi d1 px11 <- t4.b4..7
+    0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0,1,2,3, 12,13,14,15,   // 224 B.hi d2 px13 <- t5.b0..3, d3 px15 <- t5.b12..15
+    0,0,0,0xff, 0,0,0,0xff, 0,0,0,0xff, 0,0,0,0xff,   // 240 alpha
+};
+// One row group of 16 output pixels from 24 source pixels; b == NULL means no vertical blend (even scanlines use
+// one source row, odd ones the pavgb of two). xmm0..xmm9 are saved and put back as nvIopRowSSE does.
+static void nvIopScale3x2Run(const uint8_t *a, const uint8_t *b, uint8_t *d, unsigned long groups)
+{
+    uint8_t save[160] __attribute__((aligned(16)));
+    __asm__ __volatile__(
+        "movdqa %%xmm0, 0(%0)\n\t" "movdqa %%xmm1, 16(%0)\n\t" "movdqa %%xmm2, 32(%0)\n\t" "movdqa %%xmm3, 48(%0)\n\t"
+        "movdqa %%xmm4, 64(%0)\n\t" "movdqa %%xmm5, 80(%0)\n\t" "movdqa %%xmm6, 96(%0)\n\t" "movdqa %%xmm7, 112(%0)\n\t"
+        "movdqa %%xmm8, 128(%0)\n\t" "movdqa %%xmm9, 144(%0)\n\t"
+        : : "r"(save) : "memory");
+#define NV_IOP_SCALE_BODY \
+        "movdqa %%xmm0, %%xmm6\n\t" "pshufb 0(%[m]), %%xmm6\n\t" \
+        "movdqa %%xmm1, %%xmm7\n\t" "pshufb 16(%[m]), %%xmm7\n\t" "por %%xmm7, %%xmm6\n\t" \
+        "movdqa %%xmm2, %%xmm7\n\t" "pshufb 32(%[m]), %%xmm7\n\t" "por %%xmm7, %%xmm6\n\t" \
+        "movdqa %%xmm0, %%xmm7\n\t" "pshufb 48(%[m]), %%xmm7\n\t" \
+        "movdqa %%xmm1, %%xmm8\n\t" "pshufb 64(%[m]), %%xmm8\n\t" "por %%xmm8, %%xmm7\n\t" \
+        "movdqa %%xmm2, %%xmm8\n\t" "pshufb 80(%[m]), %%xmm8\n\t" "por %%xmm8, %%xmm7\n\t" \
+        "movdqa %%xmm0, %%xmm8\n\t" "pshufb 96(%[m]), %%xmm8\n\t" \
+        "movdqa %%xmm1, %%xmm9\n\t" "pshufb 112(%[m]), %%xmm9\n\t" "por %%xmm9, %%xmm8\n\t" \
+        "movdqa %%xmm2, %%xmm9\n\t" "pshufb 128(%[m]), %%xmm9\n\t" "por %%xmm9, %%xmm8\n\t" \
+        "pavgb %%xmm8, %%xmm7\n\t" \
+        "movdqa %%xmm6, %%xmm8\n\t" "punpckldq %%xmm7, %%xmm8\n\t" "por 240(%[m]), %%xmm8\n\t" "movntdq %%xmm8, 0(%[d])\n\t" \
+        "movdqa %%xmm6, %%xmm9\n\t" "punpckhdq %%xmm7, %%xmm9\n\t" "por 240(%[m]), %%xmm9\n\t" "movntdq %%xmm9, 16(%[d])\n\t" \
+        "movdqa %%xmm3, %%xmm6\n\t" "pshufb 0(%[m]), %%xmm6\n\t" \
+        "movdqa %%xmm4, %%xmm7\n\t" "pshufb 16(%[m]), %%xmm7\n\t" "por %%xmm7, %%xmm6\n\t" \
+        "movdqa %%xmm5, %%xmm7\n\t" "pshufb 32(%[m]), %%xmm7\n\t" "por %%xmm7, %%xmm6\n\t" \
+        "movdqa %%xmm3, %%xmm7\n\t" "pshufb 144(%[m]), %%xmm7\n\t" \
+        "movdqa %%xmm4, %%xmm8\n\t" "pshufb 160(%[m]), %%xmm8\n\t" "por %%xmm8, %%xmm7\n\t" \
+        "movdqa %%xmm5, %%xmm8\n\t" "pshufb 176(%[m]), %%xmm8\n\t" "por %%xmm8, %%xmm7\n\t" \
+        "movdqa %%xmm3, %%xmm8\n\t" "pshufb 192(%[m]), %%xmm8\n\t" \
+        "movdqa %%xmm4, %%xmm9\n\t" "pshufb 208(%[m]), %%xmm9\n\t" "por %%xmm9, %%xmm8\n\t" \
+        "movdqa %%xmm5, %%xmm9\n\t" "pshufb 224(%[m]), %%xmm9\n\t" "por %%xmm9, %%xmm8\n\t" \
+        "pavgb %%xmm8, %%xmm7\n\t" \
+        "movdqa %%xmm6, %%xmm8\n\t" "punpckldq %%xmm7, %%xmm8\n\t" "por 240(%[m]), %%xmm8\n\t" "movntdq %%xmm8, 32(%[d])\n\t" \
+        "movdqa %%xmm6, %%xmm9\n\t" "punpckhdq %%xmm7, %%xmm9\n\t" "por 240(%[m]), %%xmm9\n\t" "movntdq %%xmm9, 48(%[d])\n\t" \
+        "add $96, %[a]\n\t" "add $64, %[d]\n\t"
+    __asm__ __volatile__(
+        "cmp $0, %[b]\n\t" "je 2f\n\t"
+        "1:\n\t"
+        "movdqu 0(%[a]), %%xmm0\n\t" "pavgb 0(%[b]), %%xmm0\n\t"
+        "movdqu 16(%[a]), %%xmm1\n\t" "pavgb 16(%[b]), %%xmm1\n\t"
+        "movdqu 32(%[a]), %%xmm2\n\t" "pavgb 32(%[b]), %%xmm2\n\t"
+        "movdqu 48(%[a]), %%xmm3\n\t" "pavgb 48(%[b]), %%xmm3\n\t"
+        "movdqu 64(%[a]), %%xmm4\n\t" "pavgb 64(%[b]), %%xmm4\n\t"
+        "movdqu 80(%[a]), %%xmm5\n\t" "pavgb 80(%[b]), %%xmm5\n\t"
+        NV_IOP_SCALE_BODY "add $96, %[b]\n\t" "sub $1, %[n]\n\t" "jnz 1b\n\t"
+        "jmp 3f\n\t"
+        "2:\n\t"
+        "movdqu 0(%[a]), %%xmm0\n\t" "movdqu 16(%[a]), %%xmm1\n\t" "movdqu 32(%[a]), %%xmm2\n\t"
+        "movdqu 48(%[a]), %%xmm3\n\t" "movdqu 64(%[a]), %%xmm4\n\t" "movdqu 80(%[a]), %%xmm5\n\t"
+        NV_IOP_SCALE_BODY "sub $1, %[n]\n\t" "jnz 2b\n\t"
+        "3:\n\t"
+        : [a] "+r"(a), [b] "+r"(b), [d] "+r"(d), [n] "+r"(groups)
+        : [m] "r"(kIopScale3x2)
+        : "memory", "cc", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9");
+#undef NV_IOP_SCALE_BODY
+    __asm__ __volatile__(
+        "movdqa 0(%0), %%xmm0\n\t" "movdqa 16(%0), %%xmm1\n\t" "movdqa 32(%0), %%xmm2\n\t" "movdqa 48(%0), %%xmm3\n\t"
+        "movdqa 64(%0), %%xmm4\n\t" "movdqa 80(%0), %%xmm5\n\t" "movdqa 96(%0), %%xmm6\n\t" "movdqa 112(%0), %%xmm7\n\t"
+        "movdqa 128(%0), %%xmm8\n\t" "movdqa 144(%0), %%xmm9\n\t"
+        : : "r"(save) : "memory");
+}
+// The frame-level gate: exact 3:2 geometry, 8-bit pixels, 16-byte aligned rows. Returns false to leave the frame
+// to the scalar loop.
+static bool nvIopScale3x2(const volatile uint32_t *src, unsigned spr, unsigned w, unsigned h,
+                          volatile uint32_t *dst, unsigned dpr, unsigned dstW, unsigned dstH)
+{
+    if (!gIopScaleSimd) return false;
+    if (2 * (uint64_t)w != 3 * (uint64_t)dstW || 2 * (uint64_t)h != 3 * (uint64_t)dstH) return false;
+    if ((dstW & 15u) || (w % 24u) || (dstH & 1u)) return false;
+    if ((((uintptr_t)src | (uintptr_t)dst) & 15u) || (spr & 3u) || (dpr & 3u)) return false;
+    const unsigned long groups = dstW / 16;
+    for (unsigned dy = 0; dy < dstH; dy += 2) {
+        const uint32_t *e = (const uint32_t *)(src + (unsigned long)(3 * (dy >> 1)) * spr);
+        const uint32_t *o1 = (const uint32_t *)(src + (unsigned long)(3 * (dy >> 1) + 1) * spr);
+        const uint32_t *o2 = (const uint32_t *)(src + (unsigned long)(3 * (dy >> 1) + 2) * spr);
+        uint8_t *de = (uint8_t *)(dst + (unsigned long)dy * dpr);
+        nvIopScale3x2Run((const uint8_t *)e, nullptr, de, groups);
+        nvIopScale3x2Run((const uint8_t *)o1, (const uint8_t *)o2, de + (unsigned long)dpr * 4, groups);
+    }
+    __asm__ __volatile__("sfence" ::: "memory");
+    OSAddAtomic64(1, &gCntIopScaleFast);
+    return true;
+}
 // A copied frame completes on the VBL tick after it was copied, as a flip latches at the next vblank. Completed at once,
 // WindowServer presented twice within one refresh whenever an app's update came between its own ticks, then skipped the
 // next: frames 3-4 ms apart followed by 12-16 ms gaps, 97 presents a second on a 120 Hz panel (2026-10-21). The
@@ -1500,6 +1613,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     const bool sse = !widen && gIopSse && ((((uintptr_t)src | (uintptr_t)d) & 15) == 0) && !(spr & 3) && !(dpr & 3);
     if (rotK == 1) phxRotCopy((const void *)src, pitch, w, h, (void *)(uintptr_t)d, q.pitch, rotA, l10r, gIopSse != 0);
     else if (swScale) {
+        if (!nvIopScale3x2(src, spr, w, h, d, dpr, q.width, q.height)) {
         const uint32_t dstW = q.width, dstH = q.height;
         const uint64_t stepX = ((uint64_t)w << 16) / dstW;
         const uint64_t stepY = ((uint64_t)h << 16) / dstH;
@@ -1528,6 +1642,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
             }
         }
         __asm__ __volatile__("sfence" ::: "memory");
+        }
     }
     else for (unsigned y = 0; y < h; y++) {
         const volatile unsigned int *sp = src + (unsigned long)y * spr;
@@ -1736,6 +1851,8 @@ static SInt64 gCntIopCopySkip;
 NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_bench, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopBench, 0, "1 = time a read-only pass over the next copied frame's source (nvaccel_iop_read_us)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_sse, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopSse, 0, "1 = copy frames with SSE4.1 streaming loads (fast from write-combined surfaces), 0 = 8-byte loads (default until proven)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scale_simd, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopScaleSimd, 0, "1 = an exact-3:2 frame copy runs the pavgb/pshufb kernel (at most 1 LSB from the scalar rounding), 0 = the scalar bilinear loop");
+NVACCEL_CNT(nvaccel_iop_scale_fast,   gCntIopScaleFast,   "K7: frames copied by the pavgb/pshufb 3:2 kernel");
 NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: microseconds to read one frame's source");
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
 NVACCEL_CNT(nvaccel_iop_copy_us_max,  gIopCopyUsMax,      "the slowest copied frame, microseconds");
@@ -1954,6 +2071,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_bench);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_read_us);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_simd); sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_fast);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);
 #ifdef PHX_FB
