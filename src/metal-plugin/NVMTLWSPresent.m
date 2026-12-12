@@ -116,7 +116,7 @@ static void nvmtl_ws_note_shown(NVMTLCommandBuffer *cb) {
     if (skipCd < 0) { const char *e = getenv("NVMTL_WS_SKIP_CDQUEUE"); skipCd = e && e[0] == '1';
         if (skipCd) nvlog("ws gpu present: CoreDisplay queue commits are not presented (NVMTL_WS_SKIP_CDQUEUE)"); }
     if (skipCd && [cb->_queue.label hasPrefix:@"com.apple.CoreDisplay"]) return;
-    IOSurfaceRef shown = NULL;
+    IOSurfaceRef shown = NULL; size_t shownArea = 0;
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
         for (NVMTLTexture *t in part->surfaces) {
@@ -128,8 +128,12 @@ static void nvmtl_ws_note_shown(NVMTLCommandBuffer *cb) {
                 if (i == n && n < 16) { seen[n++] = key; nvlog("ws gpu present: swap commit writes full-screen surface %u fmt %.4s", IOSurfaceGetID(sf),
                                                               (const char *)&(uint32_t){ CFSwapInt32HostToBig(IOSurfaceGetPixelFormat(sf)) }); }
             }
+            /* a swap commit can also carry other large surfaces (capture streams); the display target is the largest */
             if (sf && IOSurfaceGetWidth(sf) >= 1920 && IOSurfaceGetHeight(sf) >= 1080 &&
-                (IOSurfaceGetPixelFormat(sf) == 0x42475241u || IOSurfaceGetPixelFormat(sf) == 0x6C313072u)) shown = sf;   /* BGRA or l10r */
+                (IOSurfaceGetPixelFormat(sf) == 0x42475241u || IOSurfaceGetPixelFormat(sf) == 0x6C313072u)) {
+                const size_t area = (size_t)IOSurfaceGetWidth(sf) * IOSurfaceGetHeight(sf);
+                if (area > shownArea) { shown = sf; shownArea = area; }
+            }
         }
     }
     if (shown) {

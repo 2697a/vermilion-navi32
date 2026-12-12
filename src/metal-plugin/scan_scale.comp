@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#version 450
+// WindowServer GPU present, exact-3:2 scaled present: a 4K (3840x2160) composite surface onto the 1440p
+// scanout slot (2560x1440). One slot pixel per invocation.
+//
+// The reference is the accel's CPU 3:2 kernel (nvrm-accel.cpp nvIopScale3x2, pavgb/pshufb): per axis it is
+// "even output picks source 3k, odd output averages source 3k+1 and 3k+2 with pavgb" - vertically first (the
+// odd output row is the byte-wise pavgb of the two source rows), then horizontally (the odd output column is
+// the byte-wise pavgb of the two picked source columns). Alpha is forced to 255 as that kernel's por mask
+// does. pavgb(b) = (a + b + 1) >> 1 per byte; this shader reproduces the kernel bit-exactly (host-side
+// cross-check: tools/scaletest).
+//
+// l10r input (pc.l10r != 0) narrows each source pixel with the same formula as the accel's CPU copy
+// (nvrm-accel.cpp, scan_l10r.comp: keep the top 8 bits of R, G, B, alpha 255) before the same blend, i.e.
+// "narrow, then scale" - the 8-bit scan-out never sees 10-bit values.
+//
+// Only exact 3:2 geometry (src == dst * 3 / 2 on both axes); the caller never dispatches anything else.
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer Src { uint s[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer Dst { uint d[]; };
+layout(push_constant) uniform PC { uint src_pitch; uint dst_pitch; uint dst_w; uint dst_h; uint l10r; } pc;
+
+// Byte-wise rounded average on B, G, R (alpha is forced by the caller's semantics; the top byte stays 0).
+uint pavg3(uint a, uint b)
+{
+    uint r = (((a & 0xffu) + (b & 0xffu) + 1u) >> 1);
+    r |= ((((a >> 8) & 0xffu) + ((b >> 8) & 0xffu) + 1u) >> 1) << 8;
+    r |= ((((a >> 16) & 0xffu) + ((b >> 16) & 0xffu) + 1u) >> 1) << 16;
+    return r;
+}
+
+// Source pixel idx, narrowed to 8-bit ARGB when the surface is l10r (ARGB2101010).
+uint fetch(uint idx)
+{
+    uint v = s[idx];
+    return pc.l10r != 0u ? (0xff000000u | ((v >> 6) & 0xff0000u) | ((v >> 4) & 0xff00u) | ((v >> 2) & 0xffu)) : v;
+}
+
+// Column col of the vertically filtered row for output row y (even: source row 3k, odd: pavgb of 3k+1, 3k+2).
+uint vfetch(uint y_trip, bool odd_y, uint col)
+{
+    uint r = y_trip * 3u * pc.src_pitch;
+    uint a = fetch(r + (odd_y ? pc.src_pitch : 0u) + col);
+    if (!odd_y) return a;
+    uint b = fetch(r + 2u * pc.src_pitch + col);
+    return pavg3(a, b);
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.dst_w * pc.dst_h) return;
+    uint x = i % pc.dst_w;
+    uint y = i / pc.dst_w;
+
+    uint y_trip = y >> 1;
+    uint sx = (x >> 1) * 3u;
+    bool odd_x = (x & 1u) != 0u;
+    bool odd_y = (y & 1u) != 0u;
+
+    uint v = odd_x ? pavg3(vfetch(y_trip, odd_y, sx + 1u), vfetch(y_trip, odd_y, sx + 2u))
+                   : vfetch(y_trip, odd_y, sx);
+    d[y * pc.dst_pitch + x] = v | 0xff000000u;
+}

@@ -12,6 +12,7 @@
  * Any failure gives the plane back and leaves this process on the CPU copy for good.
  */
 #include "scan_l10r_spv.h"   /* glslangValidator -V --vn scan_l10r_spv scan_l10r.comp -o scan_l10r_spv.h */
+#include "scan_scale_spv.h"  /* glslangValidator -V --vn scan_scale_spv scan_scale.comp -o scan_scale_spv.h */
 struct nvmtl_scan_query { uint32_t h_active, v_active, h_total, v_total, pitch_px, hubp_format, sw_mode, otg, refresh_mhz, pix_clk_khz, dcc_en, flags;
                           uint64_t frame_count, console_mc, plane_mc, earliest_mc; uint32_t acquired, plane_w, plane_h, reserved; };
 struct nvmtl_scan_slot { uint64_t mc, latched_frame; uint32_t used, flags, presents, latches; };
@@ -38,9 +39,11 @@ static struct {
     int (*status)(VkDevice, struct nvmtl_scan_status *);
     int (*release)(VkDevice, uint64_t[2]);
     uint32_t w, h, pitch, next, slotId[3];
+    uint32_t planeW, planeH, planePitch;         /* the scan-out plane; 3:2 of the surface in the scaled case */
+    int scaled;                                  /* the surface is exactly 3/2 of the plane: present via scan_scale.comp */
     VkBuffer slot[3]; VkDeviceMemory slotMem[3];
     VkCommandPool pool; VkCommandBuffer cb; VkFence fence;
-    VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline conv; VkDescriptorPool dp; VkDescriptorSet ds;   /* l10r -> 8-bit */
+    VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline conv, scale; VkDescriptorPool dp; VkDescriptorSet ds;   /* l10r -> 8-bit, 3:2 scaled */
     struct { const void *ref; uint32_t sid; void *base; nvk_buffer buf; } src[8];
     unsigned srcNext;
     uint64_t presents, drops, copyUs;
@@ -51,11 +54,12 @@ static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* the plane did not match the display surface (a resolution change): retrying, not counted as a loss */
 static int g_scan_geom_wait;
-/* The size GPU present first ran at (the boot mode). GPU present runs only at this size; every other size is drawn by the
-   CPU copy. Why: the XTX machine froze ~0.5 s after a switch to 1280x1024, the one place where GPU present could restart
-   at another size (Linux's pitch equals the width there) and the first use of the small slot layout on that card. The
-   cause is not known (.agents/findings/2026-11-20-b138-freeze-and-squat-loop.md); lift this only with that understood. */
-static uint32_t g_scan_first_w, g_scan_first_h;
+/* The plane GPU present first ran at: GPU present runs only while the plane keeps this geometry. The surface may be the
+   plane (1x) or its exact 3:2 HiDPI backing (same plane, same slot layout). Why: the XTX machine froze ~0.5 s after a
+   switch to 1280x1024, the one place where GPU present could restart at another *plane* size (Linux's pitch equals the
+   width there) and the first use of the small slot layout on that card. The cause is not known
+   (.agents/findings/2026-11-20-b138-freeze-and-squat-loop.md); a different plane size is still refused. */
+static uint32_t g_scan_first_pw, g_scan_first_ph;
 
 static void nvmtl_scan_off_locked(const char *why)
 {
@@ -76,6 +80,7 @@ static void nvmtl_scan_teardown_locked(void)
     if (g_scan.pool) pvkDestroyCommandPool(g_dev, g_scan.pool, NULL);
     if (g_scan.fence) pvkDestroyFence(g_dev, g_scan.fence, NULL);
     if (g_scan.conv) pvkDestroyPipeline(g_dev, g_scan.conv, NULL);
+    if (g_scan.scale) pvkDestroyPipeline(g_dev, g_scan.scale, NULL);
     if (g_scan.pl) pvkDestroyPipelineLayout(g_dev, g_scan.pl, NULL);
     if (g_scan.dp) pvkDestroyDescriptorPool(g_dev, g_scan.dp, NULL);
     if (g_scan.dsl) pvkDestroyDescriptorSetLayout(g_dev, g_scan.dsl, NULL);
@@ -89,7 +94,8 @@ static void nvmtl_scan_teardown_locked(void)
         if (g_scan.src[i].ref) CFRelease(g_scan.src[i].ref);
         memset(&g_scan.src[i], 0, sizeof g_scan.src[i]);
     }
-    g_scan.cb = VK_NULL_HANDLE; g_scan.pool = VK_NULL_HANDLE; g_scan.fence = VK_NULL_HANDLE; g_scan.conv = VK_NULL_HANDLE;
+    g_scan.cb = VK_NULL_HANDLE; g_scan.pool = VK_NULL_HANDLE; g_scan.fence = VK_NULL_HANDLE; g_scan.conv = VK_NULL_HANDLE; g_scan.scale = VK_NULL_HANDLE;
+    g_scan.scaled = 0; g_scan.planeW = g_scan.planeH = g_scan.planePitch = 0;
     g_scan.pl = VK_NULL_HANDLE; g_scan.dp = VK_NULL_HANDLE; g_scan.ds = VK_NULL_HANDLE; g_scan.dsl = VK_NULL_HANDLE;
     g_scan.next = 0; g_scan.lastT = 0;
 }
@@ -124,16 +130,19 @@ static int nvmtl_scan_start_locked(uint32_t w, uint32_t h, uint32_t pitch)
     if (!g_scan.query || !g_scan.acquire || !g_scan.reg || !g_scan.present || !g_scan.status || !g_scan.release) { nvmtl_scan_off_locked("no scanout exports in the ICD"); return -1; }
     struct nvmtl_scan_query q;
     int r = g_scan.query(g_dev, &q);
-    if (r || q.plane_w != w || q.plane_h != h || q.pitch_px * 4 != pitch) {
+    const int exact = !r && q.plane_w == w && q.plane_h == h && q.pitch_px * 4 == pitch;
+    /* HiDPI: WindowServer composites 3840x2160 onto the 2560x1440 plane; present that with scan_scale.comp (exact 3:2) */
+    const int scaled = !exact && !r && 2ull * w == 3ull * q.plane_w && 2ull * h == 3ull * q.plane_h;
+    if (!exact && !scaled) {
         /* The plane may follow later (a resolution change: the kext's pitch is Linux's, wider than WindowServer's rows
            below 1440p, so those modes run on the CPU copy). Not off for the session: query again in 2 s (cheap). */
         static unsigned said; if (said++ < 8) nvlog("ws gpu present: plane %ux%u pitch %u vs surface %ux%u pitch %u (query %d) - CPU copy, trying again in 2 s",
                                                     q.plane_w, q.plane_h, q.pitch_px * 4, w, h, pitch, r);
         g_scan_geom_wait = 1;   /* these retries are not plane losses: they do not count toward the 50 restarts */
         g_scan.state = 0; g_scan.retryAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ull; return -1; }
-    if (g_scan_first_w && (w != g_scan_first_w || h != g_scan_first_h)) {
-        static unsigned saidSize; if (saidSize++ < 8) nvlog("ws gpu present: surface %ux%u is not the first size %ux%u - CPU copy (b139: GPU present only at the first size)",
-                                                            w, h, g_scan_first_w, g_scan_first_h);
+    if (g_scan_first_pw && ((uint32_t)q.plane_w != g_scan_first_pw || (uint32_t)q.plane_h != g_scan_first_ph)) {
+        static unsigned saidSize; if (saidSize++ < 8) nvlog("ws gpu present: plane %ux%u is not the first plane %ux%u - CPU copy (b139: GPU present runs on the first plane only)",
+                                                            q.plane_w, q.plane_h, g_scan_first_pw, g_scan_first_ph);
         g_scan_geom_wait = 1;
         g_scan.state = 0; g_scan.retryAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ull; return -1; }
     g_scan_geom_wait = 0;
@@ -143,8 +152,14 @@ static int nvmtl_scan_start_locked(uint32_t w, uint32_t h, uint32_t pitch)
         if (g_scan.restarts && g_scan.restarts < 50) { g_scan.restarts++; g_scan.retryAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 2000000000ull; return -1; }
         g_scan.state = -1; return -1; }
     g_scan.state = 1;
-    if (!g_scan_first_w) { g_scan_first_w = w; g_scan_first_h = h; }
-    const VkDeviceSize size = (VkDeviceSize)pitch * h;
+    if (!g_scan_first_pw) { g_scan_first_pw = q.plane_w; g_scan_first_ph = q.plane_h; }
+    g_scan.scaled = scaled ? 1 : 0;
+    g_scan.planeW = q.plane_w; g_scan.planeH = q.plane_h; g_scan.planePitch = q.pitch_px * 4;
+    /* the slot is the plane (both the exact and the 3:2 surface of this plane have this row layout) */
+    const uint32_t slotPitch = g_scan.planePitch;
+    const uint32_t slotW = g_scan.planeW;
+    const uint32_t slotH = g_scan.planeH;
+    const VkDeviceSize size = (VkDeviceSize)slotPitch * slotH;
     for (int k = 0; k < 3; k++) {
         VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                    VK_SHARING_MODE_EXCLUSIVE, 0, NULL };
@@ -155,7 +170,7 @@ static int nvmtl_scan_start_locked(uint32_t w, uint32_t h, uint32_t pitch)
         if (mt < 0 || pvkAllocateMemory(g_dev, &mai, NULL, &g_scan.slotMem[k]) != VK_SUCCESS || pvkBindBufferMemory(g_dev, g_scan.slot[k], g_scan.slotMem[k], 0) != VK_SUCCESS) {
             nvmtl_scan_off_locked("slot memory failed"); return -1; }
         uint64_t mc = 0;
-        if ((r = g_scan.reg(g_dev, g_scan.slotMem[k], 0, pitch, w, h, &g_scan.slotId[k], &mc))) { nvlog("ws gpu present: register %d -> %d", k, r);
+        if ((r = g_scan.reg(g_dev, g_scan.slotMem[k], 0, slotPitch, slotW, slotH, &g_scan.slotId[k], &mc))) { nvlog("ws gpu present: register %d -> %d", k, r);
             nvmtl_scan_off_locked("slot register failed"); return -1; }
     }
     VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, g_qfam };
@@ -171,7 +186,7 @@ static int nvmtl_scan_start_locked(uint32_t w, uint32_t h, uint32_t pitch)
         VkDescriptorSetLayoutBinding b[2] = { { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL },
                                               { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL } };
         VkDescriptorSetLayoutCreateInfo dslci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, NULL, 0, 2, b };
-        VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+        VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 20 };
         VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
         VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, 1, 1, &ps };
         int ok = pvkCreateShaderModule(g_dev, &smci, NULL, &sm) == VK_SUCCESS && pvkCreateDescriptorSetLayout(g_dev, &dslci, NULL, &g_scan.dsl) == VK_SUCCESS;
@@ -183,14 +198,25 @@ static int nvmtl_scan_start_locked(uint32_t w, uint32_t h, uint32_t pitch)
         if (ok) ok = pvkCreateDescriptorPool(g_dev, &dpci, NULL, &g_scan.dp) == VK_SUCCESS;
         if (ok) { VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_scan.dp, 1, &g_scan.dsl };
                   ok = pvkAllocateDescriptorSets(g_dev, &dsai, &g_scan.ds) == VK_SUCCESS; }
+        if (ok) {   /* the 3:2 scaled pipeline shares the layout (both shaders: surface in, slot out); built even when the
+                       first surface is exact, since swap commits can mix the plane's two geometries in one session */
+            VkShaderModule ssm = VK_NULL_HANDLE;
+            VkShaderModuleCreateInfo ssci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof scan_scale_spv, scan_scale_spv };
+            ok = pvkCreateShaderModule(g_dev, &ssci, NULL, &ssm) == VK_SUCCESS;
+            if (ok) { VkComputePipelineCreateInfo scpci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, NULL, 0,
+                          { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_COMPUTE_BIT, ssm, "main", NULL }, g_scan.pl, VK_NULL_HANDLE, 0 };
+                      ok = pvkCreateComputePipelines(g_dev, VK_NULL_HANDLE, 1, &scpci, NULL, &g_scan.scale) == VK_SUCCESS; }
+            if (ssm) pvkDestroyShaderModule(g_dev, ssm, NULL); }
         if (sm) pvkDestroyShaderModule(g_dev, sm, NULL);
-        if (!ok) { nvmtl_scan_off_locked("the l10r conversion pipeline would not build"); return -1; }
+        if (!ok) { nvmtl_scan_off_locked("the ws gpu present pipelines would not build"); return -1; }
     }
     g_scan.w = w; g_scan.h = h; g_scan.pitch = pitch;
     g_scan.keepalive = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     if (g_scan.keepalive) { dispatch_source_set_timer(g_scan.keepalive, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
         dispatch_set_context(g_scan.keepalive, NULL); dispatch_source_set_event_handler_f(g_scan.keepalive, nvmtl_scan_keepalive); dispatch_resume(g_scan.keepalive); }
-    nvlog("ws gpu present: ON - %ux%u, console MC 0x%llx, three VRAM slots registered", w, h, (unsigned long long)console);
+    if (g_scan.scaled) nvlog("ws gpu present: ON - %ux%u scaled to %ux%u (3:2 compute), console MC 0x%llx, three VRAM slots registered",
+                             w, h, g_scan.planeW, g_scan.planeH, (unsigned long long)console);
+    else nvlog("ws gpu present: ON - %ux%u, console MC 0x%llx, three VRAM slots registered", w, h, (unsigned long long)console);
     return 0;
 }
 
@@ -213,14 +239,23 @@ int nvmtl_vk_scanout_present(const void *ref, uint32_t sid, void *base, uint32_t
         nvmtl_scan_start_locked(w, h, pitch);
     }
     if (g_scan.state != 1) goto out;
-    if (w != g_scan.w || h != g_scan.h || pitch != g_scan.pitch) {
-        /* A resolution change (PhxAccel resizes head 0): give the plane back, free the slots and start again in 0.5 s, so
-           GPU present comes back when the desktop returns to its first size */
-        nvmtl_scan_off_locked("the display surface changed size");
-        nvmtl_scan_teardown_locked();
-        g_scan_geom_wait = 1;
-        g_scan.state = 0; g_scan.retryAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 500000000ull;
-        goto out; }
+    /* The swap commits of a HiDPI session mix two surface geometries for this one plane: WindowServer's exact-3:2
+       backing (scaled here) and, from CoreDisplay, display-sized surfaces (exact copy). Both are complete frames for
+       the plane, so each present is classified by its own geometry. Anything else (a capture stream's 3200x1376
+       surface, say) is not a frame this plane can show: skip it, the session stays ours and the next display-surface
+       commit presents normally; a real plane change is handled by the kernel watchdog and the next start. */
+    int scaled_now = 0;
+    const int exact_now = w == g_scan.planeW && h == g_scan.planeH && pitch == g_scan.planePitch;
+    if (!exact_now) {
+        if (2ull * w == 3ull * g_scan.planeW && 2ull * h == 3ull * g_scan.planeH) scaled_now = 1;
+        else {
+            g_scan.drops++;
+            { static unsigned said; if (said++ < 8) nvlog("ws gpu present: surface %u %ux%u pitch %u is neither the %ux%u plane nor its 3:2 backing - skipped",
+                                                          sid, w, h, pitch, g_scan.planeW, g_scan.planeH); }
+            ret = 1; goto out; } }
+    { static int lastG = -1; const int g = scaled_now + 1;
+      if (g != lastG) { lastG = g; nvlog("ws gpu present: swap commit surface %ux%u pitch %u on the %ux%u plane - %s", w, h, pitch,
+                                         g_scan.planeW, g_scan.planeH, scaled_now ? "3:2 compute" : "exact copy"); } }
     nvk_buffer *src = NULL;
     /* WindowServer frees its BGRA display surfaces and makes l10r ones that can get the same id at the same address.
        An entry matched by id and address alone then kept the old import: the freed surface's pages, still wired, so
@@ -265,9 +300,29 @@ int nvmtl_vk_scanout_present(const void *ref, uint32_t sid, void *base, uint32_t
     { VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, g_scan.pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
       if (pvkAllocateCommandBuffers(g_dev, &cbai, &g_scan.cb) != VK_SUCCESS) { g_scan.cb = VK_NULL_HANDLE; nvmtl_scan_off_locked("command buffer failed"); goto out; } }
     pvkBeginCommandBuffer(g_scan.cb, &bi);
-    VkMemoryBarrier before = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT };
-    pvkCmdPipelineBarrier(g_scan.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
-    if (fmt10 && !l10r) {
+    VkMemoryBarrier before = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT };
+    pvkCmdPipelineBarrier(g_scan.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, NULL, 0, NULL);
+    if (scaled_now) {
+        if (fmt10) {
+            /* A 10-bit HDR scan-out (HUBP0 on ARGB2101010) gets no scaled present: the 3:2 shader writes 8-bit
+               ARGB and there is no 10-bit variant of it (l10r narrows, scan_l10r.comp semantics) */
+            pvkEndCommandBuffer(g_scan.cb);
+            nvmtl_scan_off_locked("3:2 scaled present: 8-bit scan-out only");
+            nvmtl_scan_teardown_locked();
+            goto out;
+        }
+        VkDescriptorBufferInfo dbi[2] = { { (VkBuffer)src->buf, 0, (VkDeviceSize)pitch * h }, { g_scan.slot[k], 0, (VkDeviceSize)g_scan.planePitch * g_scan.planeH } };
+        VkWriteDescriptorSet wds[2] = { { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_scan.ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &dbi[0], NULL },
+                                        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, g_scan.ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &dbi[1], NULL } };
+        pvkUpdateDescriptorSets(g_dev, 2, wds, 0, NULL);   /* the last frame's command buffer has finished: the set is free */
+        const uint32_t pc[5] = { pitch / 4, g_scan.planePitch / 4, g_scan.planeW, g_scan.planeH, l10r ? 1u : 0u };
+        pvkCmdBindPipeline(g_scan.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_scan.scale);
+        pvkCmdBindDescriptorSets(g_scan.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_scan.pl, 0, 1, &g_scan.ds, 0, NULL);
+        pvkCmdPushConstants(g_scan.cb, g_scan.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        pvkCmdDispatch(g_scan.cb, (pc[2] * pc[3] + 255) / 256, 1, 1);
+        VkMemoryBarrier after = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT };
+        pvkCmdPipelineBarrier(g_scan.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 1, &after, 0, NULL, 0, NULL);
+    } else if (fmt10 && !l10r) {
         /* BGRA on the 10-bit scan-out: widened on the CPU into the slot (host-visible VRAM). Rare: WindowServer draws l10r
            once colour management is up; no 10-bit variant of scan_l10r.comp is built for it */
         void *dp = NULL;
