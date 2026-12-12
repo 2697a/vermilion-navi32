@@ -17,7 +17,7 @@ BASE='/Library/Application Support/Vermilion7700XT-PhxBoot'
 STAGE='/Library/Application Support/Vermilion7700XT-Test'
 GPU='/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU'
 BUNDLE="$GPU/NVMTLDriver.bundle"
-EXPECT_SHA=51d6d297dd5c389e682a8680d881e85e34ff6cd26b0315d32cf7bff84c7d21a4
+EXPECT_SHA=589a952b261c649cc85a1cc2d426c09e9ada78c6122591f87486ad5a665f6a4c
 EXPECT_CONF=$(printf 'NVMTL_WS_PRESENT_CDCOPY=1\nNVMTL_SURFACE_HOST_PLANES=1\nNVMTL_PLANEHOST_SHARE=1\nNVMTL_SURFACE_GPU_IN=1')
 
 boot_epoch=$(sysctl -n kern.boottime | awk '{gsub(/,/,"",$4); print $4}')

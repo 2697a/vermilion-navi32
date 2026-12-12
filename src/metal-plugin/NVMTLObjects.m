@@ -1138,15 +1138,32 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
     // Importing the old CPU surface here would run ahead of this buffer and
     // overwrite that earlier GPU write. Queue order or the application's event supplies the dependency.
     if (nvmtl_surface_pending_write(cb, r)) return;
-    // Drag lag: a plane whose pages are imported but cannot be sampled in place is copied by the GPU, in this command buffer,
-    // ahead of its use; the CPU upload it replaces waited for its own submit (17% of WindowServer's main thread, 10-27).
-    if (cb && r->_planeHostOn && !cb->_c.in_rp) {
+    // Drag lag: a plane whose pages are imported but cannot be sampled in place is copied by the GPU, ahead of its use.
+    // A bind before the first recorded draw of its command buffer takes the copy into that buffer (B-02); one inside an
+    // open render pass cannot (Vulkan forbids transfers inside a render pass instance), so the copy goes into a one-shot
+    // buffer submitted at once (B-03, nvmtl_surfin_host_async). Both replace the synchronous CPU upload that waited for
+    // its own submit (17% of WindowServer's main thread, 10-27; 19/s with 4-16 ms tails in a HiDPI drag, 2026-12-12).
+    // B-03 is skipped for a surface this buffer already filled, and for one not resting in the sampled layout (this
+    // buffer rendered into it): its copy runs before the whole buffer, ahead of the layout transitions already
+    // recorded in it. Both keep the CPU upload with today's ordering instead.
+    if (cb && r->_planeHostOn) {
         @synchronized (nvmtl_surface_sync(r)) {
             const uint32_t seed = IOSurfaceGetSeed(r->_surf);
             if (r->_surfSynced && seed == r->_surfSeed) return;
-            if (!nvmtl_vk_cmd_copy_buffer_to_image_layer(&cb->_c, &r->_planeHost, r->_planeOff, (uint32_t)r->_planeRow, &r->_i, 0, 0, r->_i.w, r->_i.h, 0)) {
+            if (!cb->_c.in_rp) {
+                if (!nvmtl_vk_cmd_copy_buffer_to_image_layer(&cb->_c, &r->_planeHost, r->_planeOff, (uint32_t)r->_planeRow, &r->_i, 0, 0, r->_i.w, r->_i.h, 0)) {
+                    r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = nvmtl_vram_gen(r->_surf, r->_plane); nvmtl_mc_copy(2, (uint64_t)r->_planeRow * r->_i.h, 0);
+                    if (!cb->_surfGpuIn) cb->_surfGpuIn = [NSMutableSet new];
+                    [cb->_surfGpuIn addObject:r];
+                    static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("B-02 plane-in #%u: surface %u %ux%u GPU-copied in its command buffer", n, (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h);
+                    return;
+                }
+            } else if (r->_i.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                       && !(cb->_surfGpuIn && [cb->_surfGpuIn containsObject:r])
+                       && !nvmtl_surfin_host_async(r->_q, &r->_i, &r->_planeHost, r->_planeOff, (uint32_t)r->_planeRow)) {
                 r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = nvmtl_vram_gen(r->_surf, r->_plane); nvmtl_mc_copy(2, (uint64_t)r->_planeRow * r->_i.h, 0);
-                static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("B-02 plane-in #%u: surface %u %ux%u GPU-copied in its command buffer", n, (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h);
+                if (!cb->_surfGpuIn) cb->_surfGpuIn = [NSMutableSet new];
+                [cb->_surfGpuIn addObject:r];
                 return;
             }
         }
