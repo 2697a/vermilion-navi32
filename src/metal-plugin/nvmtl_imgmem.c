@@ -7,8 +7,10 @@
 // textures every frame; each was a kernel BO create (radv_alloc_memory, ~0.5 ms of WindowServer's frame, 10-27).
 // WP5 10-28: 64 entries filled with small blocks (the Wallpaper pane misses were ~50-120 blocks of <= 1 MB per 2 s with
 // ~60 parked holding 2-6 MB), and a pair of 16 + 32 MB blocks hit the byte cap: 512 entries, 512 MB
+// 2026-12-12: in production the pool sat at the 512 MB cap (WindowServer's 4K offscreen images are ~32 MB each) and
+// evicted every few frames; 2 GB holds ~64 of them and the 512-entry limit never binds for blocks that size.
 #define NVMTL_IMGMEM_N 512
-#define NVMTL_IMGMEM_CAP (512ull << 20)
+#define NVMTL_IMGMEM_CAP (2048ull << 20)
 static pthread_mutex_t g_imgmem_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { VkDeviceMemory mem; VkDeviceSize size; int mt; } g_imgmem[NVMTL_IMGMEM_N];
 static unsigned g_imgmem_n; static uint64_t g_imgmem_bytes, g_imgmem_hit, g_imgmem_miss, g_imgmem_kept, g_imgmem_evicted;
