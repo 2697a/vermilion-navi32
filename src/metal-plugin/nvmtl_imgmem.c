@@ -19,7 +19,9 @@ static int nvmtl_imgmem_bucket(VkDeviceSize z) { const VkDeviceSize m = 1ull << 
 static int nvmtl_imgmem_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("NVMTL_IMGMEM_RECYCLE"); on = e && e[0] == '1';
+    // On by default: WindowServer's per-frame offscreen images were ~4 ms of BO create + VA ioctls per frame, gone in
+    // the 2026-12-12 A/B (main thread CPU -20%, 99.7% reuse in steady state). NVMTL_IMGMEM_RECYCLE=0 restores the old path.
+    if (on < 0) { const char *e = getenv("NVMTL_IMGMEM_RECYCLE"); on = !(e && e[0] == '0');
         nvlog("vk: image memory recycling %s (NVMTL_IMGMEM_RECYCLE=%s)", on ? "ON" : "off", e ? e : "unset"); }
     return on;
 }
