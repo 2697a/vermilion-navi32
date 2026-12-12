@@ -1032,6 +1032,11 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // new seed: 17% of WindowServer's main thread in a System Settings drag (2026-10-27). NVMTL_SURFACE_HOST_PLANES=1.
     static int hostPlanes = -1;
     if (hostPlanes < 0) { const char *e = getenv("NVMTL_SURFACE_HOST_PLANES"); hostPlanes = e && e[0] == '1'; }
+    // A single-plane surface whose row is not on the linear pitch alignment has no alias, but its pages can still feed
+    // the GPU: import them once and fill the private image with a copy in the consuming command buffer, instead of the
+    // synchronous CPU upload the image needs today. NVMTL_SURFACE_GPU_IN=1.
+    static int gpuIn = -1;
+    if (gpuIn < 0) { const char *e = getenv("NVMTL_SURFACE_GPU_IN"); gpuIn = e && e[0] == '1'; }
     if (hostOn && hostPlanes && surf && IOSurfaceGetPlaneCount(surf) > 1 && plane < IOSurfaceGetPlaneCount(surf)) {
         uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(surf), *pb = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, plane);
         const size_t row = IOSurfaceGetBytesPerRowOfPlane(surf, plane), sh = IOSurfaceGetHeightOfPlane(surf, plane);
@@ -1071,8 +1076,11 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
         const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf), al = nvmtl_vk_host_import_align();
         // the surface is mapped in whole pages: its allocation rounded up to the import alignment is still its own
         const size_t alloc = IOSurfaceGetAllocSize(surf), span = al ? (alloc + al - 1) & ~(al - 1) : 0;
+        // copyIn: the GPU copy path needs whole texels per row, not the 256 B linear pitch an alias needs
+        const int copyIn = gpuIn && row % (bpp ? bpp : 4) == 0;
         if (base && al && !((uintptr_t)base & (al - 1)) && alloc && (size_t)w * (bpp ? bpp : 4) <= row
-            && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc && nvmtl_vk_surface_pitch_ok(row, bpp, w, h)) {
+            && h <= sh && row % 32 == 0 && row * (h - 1) + (size_t)w * (bpp ? bpp : 4) <= alloc
+            && (copyIn || nvmtl_vk_surface_pitch_ok(row, bpp, w, h))) {
             nvk_buffer hb;
             if (!nvmtl_vk_buffer_import_host(base, span, &hb)) {
                 // WindowServer composes each frame into its display surface ('CoreDisplay Scanout'); on a discrete GPU those
@@ -1155,7 +1163,14 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
                         nvlog("surface %u %ux%u pitch %zu -> its own pages (host import, no copies)", (unsigned)IOSurfaceGetID(surf), w, h, row);
                     return 0;
                 }
-                nvmtl_vk_buffer_destroy(&hb);
+                if (copyIn) {
+                    // the row cannot be a linear alias: the private image is filled from these pages by a GPU copy in
+                    // the command buffer that reads it (nvmtl_surface_in_for_cb), not by a synchronous CPU upload
+                    t->_planeHost = hb; t->_planeHostOn = YES; t->_planeOff = 0; t->_planeRow = row;
+                    static unsigned said; if (said++ < 8)
+                        nvlog("surface %u %ux%u pitch %zu: no linear alias, GPU-copied in the command buffer per use (single-plane)",
+                              (unsigned)IOSurfaceGetID(surf), w, h, row);
+                } else nvmtl_vk_buffer_destroy(&hb);
             }
         }
     }
@@ -1185,7 +1200,7 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
     // format can be, whatever the first wrapper asked for.
     if (!stex && nvmtl_vk_format_is_storage(vkf)) stex = 1;
     if (surf) {
-        const size_t prow = IOSurfaceGetBytesPerRow(surf), pplanes = IOSurfaceGetPlaneCount(surf);
+        const size_t prow = IOSurfaceGetBytesPerRowOfPlane(surf, (uint32_t)plane), pplanes = IOSurfaceGetPlaneCount(surf);
         nvlog("item 7: surface %u %ux%u plane %lu -> a private image, copied in and out (%s; row %zu bytes, %zu plane(s))",
               (unsigned)IOSurfaceGetID(surf), w, h, (unsigned long)plane,
               (plane != 0 || pplanes > 1) ? "more than one plane" : ((size_t)w * (bpp ? bpp : 4) > prow || h > IOSurfaceGetHeight(surf)) ? "image larger than the surface"

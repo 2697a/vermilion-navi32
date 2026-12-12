@@ -1145,7 +1145,7 @@ static void nvmtl_surface_in_for_cb(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
             const uint32_t seed = IOSurfaceGetSeed(r->_surf);
             if (r->_surfSynced && seed == r->_surfSeed) return;
             if (!nvmtl_vk_cmd_copy_buffer_to_image_layer(&cb->_c, &r->_planeHost, r->_planeOff, (uint32_t)r->_planeRow, &r->_i, 0, 0, r->_i.w, r->_i.h, 0)) {
-                r->_surfSeed = seed; r->_surfSynced = YES; nvmtl_mc_copy(2, (uint64_t)r->_planeRow * r->_i.h, 0);
+                r->_surfSeed = seed; r->_surfSynced = YES; r->_surfGen = nvmtl_vram_gen(r->_surf, r->_plane); nvmtl_mc_copy(2, (uint64_t)r->_planeRow * r->_i.h, 0);
                 static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("B-02 plane-in #%u: surface %u %ux%u GPU-copied in its command buffer", n, (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h);
                 return;
             }
@@ -1392,7 +1392,10 @@ static BOOL nvmtl_plane_mapped(NVMTLTexture *r, const void *base, size_t row, vm
     }
     return YES;
 }
-- (void)nvmtlSurfaceIn {
+- (void)nvmtlSurfaceIn { [self nvmtlSurfaceInForce:NO]; }
+// force: a planeHost texture's image may hold a GPU copy recorded in a command buffer abandoned before its submit;
+// a CPU reader must not take the synced stamp for current then (getBytes, replaceRegion).
+- (void)nvmtlSurfaceInForce:(BOOL)force {
     NVMTLTexture *r = _parent ? _parent : self;
     if (!r->_surf) return;
     if (r->_hostOn) {   // host-backed: the GPU reads the surface's own pages, so only the writer's busy stamp matters
@@ -1404,7 +1407,7 @@ static BOOL nvmtl_plane_mapped(NVMTLTexture *r, const void *base, size_t row, vm
     @synchronized (nvmtl_surface_sync(r)) {
     if (r->_clientWritten) nvmtl_busy_wait(r->_surf, r->_plane);
     const uint32_t vgen = r->_vramOn ? 0 : nvmtl_vram_gen(r->_surf, r->_plane);
-    if (r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen)) return;
+    if (!(force && r->_planeHostOn) && r->_surfSynced && IOSurfaceGetSeed(r->_surf) == r->_surfSeed && (r->_vramOn || vgen == r->_surfGen)) return;
     if (!r->_clientWritten && nvmtl_busy_foreign(r->_surf, r->_plane)) { r->_clientWritten = YES; nvmtl_busy_wait(r->_surf, r->_plane); }
     if (![r nvmtlSurfaceCopyable]) return;
     { uint32_t now = IOSurfaceGetSeed(r->_surf);
@@ -1586,7 +1589,7 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
         [self getBytes:bytes bytesPerRow:row bytesPerImage:0 fromRegion:region mipmapLevel:level slice:0];
         return;
     }
-    [self nvmtlSurfaceIn];
+    [self nvmtlSurfaceInForce:YES];
     nvmtl_census("getBytes", (uint32_t)region.size.width, (uint32_t)region.size.height, _surf != NULL);
     if (nvmtl_vk_image_read_region_level_layer(_q, [self nvi], (uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
@@ -1600,7 +1603,7 @@ static BOOL nvmtl_region_fits(MTLRegion r, NSUInteger level, NSUInteger slice) {
         if (!src || region.origin.x > _i.w || region.size.width > _i.w - region.origin.x) { nvlog("getBytes: texture buffer is not CPU-visible or the region is outside it"); return; }
         memcpy(bytes, src + _backOff + region.origin.x * _i.bpp, region.size.width * _i.bpp); return; }
     if (level >= [self mipmapLevelCount]) { nvlog("getBytes: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
-    [self nvmtlSurfaceIn];
+    [self nvmtlSurfaceInForce:YES];
     nvk_image *im = [self nvi];
     BOOL vol = im->mtl_type == 7;
     int rc;
@@ -1656,7 +1659,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
             (unsigned long)region.size.height, (unsigned long)region.origin.x, (unsigned long)region.origin.y, (unsigned long)level, (unsigned long)row,
             [self nvi]->w, [self nvi]->h, nvmtl_surf_id(self), nz, nn); }
       g_trace_mute = was; }
-    if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceIn];
+    if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, 0)) [self nvmtlSurfaceInForce:YES];
     if (nvmtl_vk_image_write_region_level_layer(_q, [self nvi], (const uint8_t *)bytes, row, (uint32_t)region.origin.x, (uint32_t)region.origin.y,
                                                 (uint32_t)region.size.width, (uint32_t)region.size.height, (uint32_t)level + _baseLevel, _baseSlice))
         nvlog("replaceRegion: upload FAILED");
@@ -1672,7 +1675,7 @@ static void nvmtl_mip_autofill(NVMTLTexture *t, const void *bytes, size_t row, M
         if (bb.storageMode == MTLStorageModeManaged) [bb didModifyRange:NSMakeRange(at, len)];
         return; }
     if (level >= [self mipmapLevelCount]) { nvlog("replaceRegion: mip level %lu — this texture has %lu", (unsigned long)level, (unsigned long)[self mipmapLevelCount]); return; }
-    if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceIn];
+    if (!bytes || row < (size_t)_i.w * (_i.bpp ? _i.bpp : 4) || !nvmtl_surface_full_overwrite(self, region, level, slice)) [self nvmtlSurfaceInForce:YES];
     nvk_image *im = [self nvi];
     BOOL vol = im->mtl_type == 7;
     int rc;

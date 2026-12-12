@@ -48,7 +48,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
   nvk_buffer _scanVram; BOOL _scanOn;   // WindowServer's display surface drawn in VRAM, written back to _hostBuf at each seal
-  nvk_buffer _planeHost; BOOL _planeHostOn; size_t _planeOff, _planeRow;   // a plane the GPU cannot sample in place: its pages, GPU-copied into _i
+  nvk_buffer _planeHost; BOOL _planeHostOn; size_t _planeOff, _planeRow;   // a plane (or a single-plane surface) the GPU cannot sample in place: its pages, GPU-copied into _i
   BOOL _scanTiled;   // NVMTL_WS_SCANOUT_TILED: the display surface drawn into a tiled image _i, copied to _hostBuf at each seal
   BOOL _drawTiled;   // NVMTL_DRAWABLE_TILED: an app's CAMetalLayer drawable drawn into a tiled image _i, copied to _hostBuf when presented
   BOOL _cbPresented;   // a _drawTiled drawable that a command buffer presented (-presentDrawable:) at least once: from then on only the presenting command buffer copies it
