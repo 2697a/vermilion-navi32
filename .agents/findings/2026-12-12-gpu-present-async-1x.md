@@ -41,8 +41,13 @@ HiDPI 下也走 exact-copy 呈现（CoreDisplay 的 1440p display surface，4K �
 
 ## 遗留与后续候选
 
-- kext 的 console CPU 拷贝仍以 ≈WS 帧率（~39/s）白烧（拷向 off-screen console，
-  `iop_ok` 持续增长），不在关键路径；accel 侧 idle 化可作后续优化。
+- kext 的 console CPU 拷贝**已经 idle 化**（既有机制，无需新代码）：`performTransaction` 在
+  `debug.nvaccel_iop_skipforeign=1` 时调用 `PHX_FB_FN_SCAN_FOREIGN` → `scanForeign()`
+  读 HUBP0 当前前地址，只要不是 A（console）/B 即跳过（nvrm-accel.cpp:1526-1544、
+  phxfb.cpp:892-907）；router 每 boot 武装该 knob。2026-12-12 22:0x 实测：
+  `nvaccel_iop_skipped_foreign` ~100/s、`nvaccel_iop_src_surf` 不增、`iop_copy_us_sum`
+  冻结（6.39s 全部来自接管前启动期）。此前"console 拷贝仍白烧 ~39/s"的说法是误读
+  （`iop_ok` 把 skip 也计入）。
 - 3:2 compute（scan_scale.comp）仍只在 CDCOPY=0 时有输入；生产 conf 恒 CDCOPY=1。
 - `nvlog` 里程碑 8 次去重后静默（24000 presents 后不再打印），活体取证须 dtrace。
 
