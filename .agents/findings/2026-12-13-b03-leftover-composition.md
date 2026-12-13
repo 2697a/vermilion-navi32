@@ -56,3 +56,27 @@ a) 静态壁纸 A/B：排除 50 fps 视频内容节奏，验证"产能 cap"假�
 b) GPU 侧计时：RADV submit→fence 或 kext 时间戳，量化 4K 合成+下采样时长；
 c) surface 纹理导入缓存（按 IOSurface id/generation 复用，省 ~0.9 ms/帧）；
 d) 720p 真 2x（合成背板恰 2560×1440，绕开 4K 合成，未实测）。
+
+## 2026-12-13 静态壁纸 A/B（产能假设验证，同 boot/WS 2396）
+
+操作：System Events 把桌面换为静态图（`/System/Library/CoreServices/DefaultDesktop.heic`，3840×2160 静态 heic），
+壁纸商店 provider 由 `choice.aerials` 变为 `choice.image`（LastSet 10:08:30）；`WallpaperAerialsExtension`
+5 秒 CPU 零增长（0:00.97 恒定）→ 视频确已停。两段式探针 `/tmp/dt_present2.d`（30 s，按 present 几何分类）：
+前 10 s 手离开，之后拖窗。
+
+结果：
+
+- **拖拽期 presents 51.8/s、49.3/s**（最后两个 4 s 窗），与视频壁纸时 50.5 fps 一致 → **产能假设成立**：
+  HiDPI 的 ~50 fps 上限与壁纸内容无关。
+- 空闲期仍有 ~26/s presents（4 s 窗 159→265→366→469），几何全是 2560×1440 display set；来源疑为
+  运行中 UI 的持续动画（Qoder 界面指示器），非壁纸（航拍扩展 CPU 已证空闲）。26/s 基线上叠加拖拽仍只到
+  ~50/s，进一步支持产能上限。
+- 全部 present 几何 = 2560×1440 pitch 10240（surface id 474/109 乒乓）；慢 present（>2 ms）同几何、
+  占比 ~11%（113/999）；present 时长主桶 0.5–1 ms——present 本身不是瓶颈，与 spindump 一致。
+- 帧间隔直方图本轮为累计聚合，混有 38–42 ms 长簇（空闲动画节奏）与 20–22 ms 簇（拖拽 50 Hz 节奏），
+  无法按阶段拆开（本轮缺陷；下轮用 `trunc(@agg,0)` 分阶段）。
+
+结论：静态壁纸下拖拽仍 ~50 fps → HiDPI 50 fps 上限=4K 合成管线产能，与内容、present、GUI 事件量无关；
+结合 spindump（主线程 7.5 ms/帧已入预算）→ 剩余成本在 GPU 侧 4K 合成+CoreDisplay 完成链。
+桌面现为静态图；恢复航拍在系统设置里重选即可。
+
