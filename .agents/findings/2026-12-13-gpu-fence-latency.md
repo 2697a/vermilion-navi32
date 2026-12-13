@@ -1,4 +1,4 @@
-# 2026-12-13 GPU 侧计时：RADV submit → fence 完成时长（WindowServer, dtrace）
+# 2026-12-13 GPU 侧计时：RADV submit → fence 完成时长（WindowServer；dtrace + 内核 GPUTime）
 
 **环境：** boot D6293E0D（12-13 09:48），WS pid 2396，HiDPI 1920×1080 UI @100Hz（4K backing），
 静态壁纸（`choice.image`，DefaultDesktop.heic），async present 臂 armed（flip=0/scan=1，B-03 收据）。
@@ -186,6 +186,31 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
 - **边界：** 单个 28s 拖窗窗、静态壁纸；lsq bug 使"h4 等待是否本线程提交"本轮不可复核（待需要时补测）；
   句柄号分配顺序不可跨会话推断。
 
+### 轮 10（内核 GPUTime 逐笔 trace，A/B：1x vs HiDPI；用户全程拖窗）
+
+- **方法（内核侧，非 dtrace）：** `debug.phxgpu_time_on=1` + `debug.phxgpu_trace=1`（b157/b158；
+  vermilion-boot `phx_gputime.cpp` / `phx_queue.cpp gpuSubmit`）。每笔用户提交在 IB 前/后各插一个
+  GPU 时间戳（top/bottom-of-pipe，SMUIO GOLDEN_TSC 100MHz），记录 队列/ctx/CPU 入队时刻/start/end/
+  IB dwords/IB 数 于 4096 环；`debug.phxgpu_trace_dump` 读文本、`debug.phxgpu_time` 读聚合、
+  `debug.phxgpu_time_reset` 清零。一次管理员弹窗脚本：enable → 35s（用户持续拖窗）→ dump → disable；
+  两臂各一次（A=1x 2560×1440@100Hz；B=HiDPI UI 1920×1080@100Hz / 3840×2160 backing）。
+- **样本：** 环各保留最后 4096 笔。A 总量 21,386 笔/35s（窗口 6.31s，649/s）；B 总量 10,817 笔/35s
+  （窗口 ~13.2s，309/s）。均为 gfx 队列、ctx=1 WS pid 2396（B 另含微量 DisplaysExt/SecurityAgent，
+  <0.3%）。帧切分=以 dur>2.5ms 的"大提交"为界（离线 `/tmp/analyze10d.py`）。
+- **核心 A/B（中位）：**
+  - 帧周期：A **10.00ms**（p10–p90 9.69–10.32，100fps 满帧）；B **20.77ms**（15.67–27.91，抖动大，48.1fps）
+  - GPU 忙/帧：A **5.15ms（51.2%）**；B **15.16ms（68.5%）**；35s 聚合占空 A 47.8%、B 69.5%
+  - 大提交（两臂同为 dw=168、2 IB 的同尺寸命令列表，唯一变量是面尺寸）：
+    A **3.55ms**（3.25–3.80）→ B **11.86ms**（10.12–14.18）；像素 2.25×、时间 3.34×；
+    有效带宽（ARGB 读写双程）A ≈ 8.3 GB/s → B ≈ **5.6 GB/s**
+  - 周边像素相关提交（每笔）：472dw 0.18–0.46 → 1.11ms；520dw 0.26 → 0.94ms（3.4–3.6×）；
+    **136dw 两臂恒定 0.53ms**（与像素无关的每提交固定成本）
+  - B 每帧构成：168dw 大 pass ~9.7ms + 472/520dw ~2.0ms + 136dw ~0.55ms + 小笔 ~0.1ms ≈ 15.2ms
+- **判读：** 见判读第 5 条（含对轮 9 占空口径的更正）。
+- **边界：** trace 使每笔提交多两个 end-of-pipe 事件 + 3 次 GOLDEN_TSC 读（仅追踪期，逐笔 µs 级扰动）；
+  TraceRec 无 fence seq——与轮 5–9 的句柄/seq 只能按时间与结构对齐，不能逐笔 join；
+  168dw pass 的 IB 内容（GPU VA）不可读，pass 语义（合成 or 转换）未直证；单显示器/静态壁纸/拖窗负载。
+
 ## 判读
 
 1. HiDPI@100Hz 活跃期，WS 的 RADV 提交面：~250–330 submits/s、~220–260 waits/s，全部带 fence、
@@ -205,6 +230,19 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
    的 present 门控 fence 由**另一条** worker 线程的提交 signal；同线程时 gate seq 几乎即其最后一笔提交。
    **轮 9 事件级修订：** 帧↔fence 由 seq 一一对应（1416/1416 唯一、严格递增、步长中位 4）；h5/h6
    混合为绑定切换过渡（切换帧 h4→h5→h6 双等），非双缓冲轮转。门控归因闭环。
+5. **轮 10（内核 GPUTime 逐笔 A/B）为正面结果：~10ms GPU 段 = 一笔 168 dword 的全帧 pass，
+   以 ~5.6–8.3 GB/s 有效带宽执行**（ARGB 读写双程口径；本卡本地显存实测 823–837 GB/s → 用掉约
+   1/100–1/150；且效率随 4K 反而下降：1x 8.3 → HiDPI 5.6 GB/s）。同尺寸命令列表（dw=168、2 IB）
+   两臂唯一变量是面尺寸：3.55ms @2560×1440 → 11.86ms @3840×2160（像素 2.25×、时间 3.34×）。
+   周边像素相关提交同步放大 3.4–3.6×/笔（472dw 0.18–0.46→1.11ms；520dw 0.26→0.94ms），
+   而 136dw 提交两臂恒定 0.53ms——与像素无关的每提交固定 GPU 成本（与 RELEASE_MEM 全 GL2
+   WB/INV、管道排空一致的签名，未单独证）。
+   **同时修正轮 9 的占空口径（事实前提更正）：** 轮 9 由 fence 延迟推得的 "GPU 段 ~10.3ms、
+   占空 ~54%（近一半闲置）" 只覆盖帧尾两笔提交的在途时间，低估了帧内更早的 GPU 工作。
+   内核逐笔实测：HiDPI 帧周期 20.77ms、GPU 忙于帧内 15.16ms（68.5%；35s 聚合 69.5%），
+   1x 帧周期 10.00ms、忙 5.15ms（51.2%；聚合 47.8%）。"串行、非吞吐饱和" 方向不变（HiDPI 仍
+   有 ~31% 空闲），但真实构成是：大 pass ~9.7ms + 周边像素缩放提交 ~2.6ms + 固定提交成本
+   ~0.55ms。硬件能力佐证不变：本地 BO 拷贝 823–837 GB/s、present 拷贝 ~1ms、1x 100fps 满帧。
 
 ## 证据文件
 
@@ -218,6 +256,10 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
   copyin invalid address（IB 内容指纹失败，非 dynvar drops）。
 - 脚本：`/tmp/dt_gpu{2..9}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
   轮 9 离线分析脚本 `/tmp/analyze9{,b,c,d}.py`。
+- 轮 10（内核 GPUTime）：原始 `/tmp/gputime10.{trace.txt,time.txt,open,done}`（1x 臂）、
+  `/tmp/gputime11.*`（HiDPI 臂）、运行脚本 `/tmp/gputime_run1{0,1}.sh`、读取器
+  `/tmp/gputrace_reader.c`、离线分析 `/tmp/analyze10{,b,c,d}.py`；全部归档
+  `~/.vermilion/gputime-20261213/`（含 SHA256 与 `ab_analyze.txt`）。开关已还原为 0/0。
 
 ## 边界
 
