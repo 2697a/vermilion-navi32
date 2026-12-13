@@ -211,6 +211,38 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
   TraceRec 无 fence seq——与轮 5–9 的句柄/seq 只能按时间与结构对齐，不能逐笔 join；
   168dw pass 的 IB 内容（GPU VA）不可读，pass 语义（合成 or 转换）未直证；单显示器/静态壁纸/拖窗负载。
 
+### 轮 11（提交指纹 userland↔kernel 1:1；调用栈定位 168dw pass 出处）
+
+- **方法（双通道，一次弹窗）：** dtrace pid 2396 探针挂 `acd_kext_submit:entry/return`
+  （copyin plan：n_ibs@16、has_fence@20、ibs@8、每 32B 偏移 16 的 ib_bytes，守卫读前 4 个 IB），
+  每笔成功提交打 `S ts tid seq nib hf tot b0..b3`；对指纹 `nib==2 && tot==672` 另打 `BIG` +
+  **ustack(20)**。同一 30s 窗内同时开内核 GPUTime（`time_on/reset/trace=1`，`kill -KILL` 后 dump）。
+  用户全程拖窗。
+- **指纹 1:1（正面）：** userland 7,635 笔/28.0s；`(2 IB, 672 B)` 恰 1,229 笔（~44–45/s），
+  **ib_bytes 对 100% 唯一：`(224, 448)`**（56dw+112dw 两条 IB）。内核环（最后 4096 笔，窗口
+  12.92s）`(2 IB, dw=168)` 591 笔 = 45.7/s；userland 同窗（最后 4096 笔，14.85s）665 笔
+  = 44.8/s——**速率差 2% 内，指纹逐笔对应成立**。
+- **提交面分布（userland tot）：** 1888B/472dw 4009（134/s）、544B/136dw 1400、**672B/168dw
+  1229**、2080B/520dw 587、1824B/456dw 139、其余零散。presents 标记 465–499/10s（~50/s）。
+- **内核侧大 pass 时长：** 91% 落 10–14ms（中位 12.12ms、p90 13.2ms、max 18.2ms）；另有
+  ~29 笔 0–8ms 短尾（非拖窗时刻/静置帧，未单独证）。
+- **调用栈（1,229/1,229 完全一致，从内到外）：** `acd_kext_submit` ← `acd_ioctl` ←
+  `ac_drm_cs_submit_raw2` ← `radv_amdgpu_winsys_cs_submit` ← `radv_queue_submit` ←
+  `vk_queue_submit_final` ← `vk_queue_submit` ← `vk_common_QueueSubmit2` ←
+  `vk_common_QueueSubmit` ← `nvmtl_vk_submit_begin_at` ←
+  `-[NVMTLCommandBuffer(EventSubmission) nvmtlSubmitAhead]` ← `nvmtl_gsub_ahead_pass` ←
+  `__nvmtl_pump_buffers_block_invoke_2` ← libdispatch（`_dispatch_call_block_and_release` /
+  `_dispatch_lane_serial_drain` / `_dispatch_workloop_worker_thread` / `pthread_wqthread`）。
+- **生产者：** 6 条线程（263786/264810/264811/265687/270715/270716，各 134–267 笔）=
+  libdispatch workloop worker 池，执行插件自身的 submit-ahead 泵。
+- **判读：** 168dw pass 是 **WindowServer 合成器（Metal 编码）的整帧命令缓冲**，经 Metal 插件
+  `nvmtlSubmitAhead`/`nvmtl_gsub_ahead_pass` 的 **submit-ahead 泵**（后台 dispatch workloop）
+  提交到 RADV gfx 队列——不是 RADV 内部拷贝/blit、不是 present/scanout 提交、也不在主线程编码。
+  即轮 10 的 ~12ms GPU 段就是 4K 整帧合成 pass 本身；RADV 执行效率（5.6 GB/s 有效带宽）是该
+  pass 的成本所在，成为 HiDPI 吞吐的下一个杠杆。
+- **边界：** IB 内容（GPU VA）不可读，pass 内部着色/混合语义未直证（栈只证明"谁的、哪条路径"）；
+  ustack 20 帧内 WS 侧已剥离但泵内符号完整；单 28–30s 窗、静态壁纸、拖窗负载。
+
 ## 判读
 
 1. HiDPI@100Hz 活跃期，WS 的 RADV 提交面：~250–330 submits/s、~220–260 waits/s，全部带 fence、
@@ -243,6 +275,13 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
    1x 帧周期 10.00ms、忙 5.15ms（51.2%；聚合 47.8%）。"串行、非吞吐饱和" 方向不变（HiDPI 仍
    有 ~31% 空闲），但真实构成是：大 pass ~9.7ms + 周边像素缩放提交 ~2.6ms + 固定提交成本
    ~0.55ms。硬件能力佐证不变：本地 BO 拷贝 823–837 GB/s、present 拷贝 ~1ms、1x 100fps 满帧。
+6. **轮 11（提交指纹定位）为正面结果：** 168dw pass 与 userland `(2 IB, 672 B, ibs 224+448)`
+   逐笔 1:1（速率 45.7 vs 44.8/s），调用栈唯一且泵内完全符号化——该 pass 由 **Metal 插件
+   submit-ahead 泵**（`__nvmtl_pump_buffers_block_invoke_2` → `nvmtl_gsub_ahead_pass` →
+   `nvmtlSubmitAhead` → `nvmtl_vk_submit_begin_at` → vkQueueSubmit → RADV → acd_kext_submit，
+   生产者为 6 条 libdispatch workloop 线程）提交。归属：**WindowServer 合成器整帧命令缓冲的
+   异步泵提交**，非 RADV 内部路径、非 present/scanout、非主线程编码。下一个杠杆 = 该 4K 合成
+   pass 在 RADV/硬件上的执行效率（当前 5.6 GB/s 有效带宽）。
 
 ## 证据文件
 
@@ -260,6 +299,9 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
   `/tmp/gputime11.*`（HiDPI 臂）、运行脚本 `/tmp/gputime_run1{0,1}.sh`、读取器
   `/tmp/gputrace_reader.c`、离线分析 `/tmp/analyze10{,b,c,d}.py`；全部归档
   `~/.vermilion/gputime-20261213/`（含 SHA256 与 `ab_analyze.txt`）。开关已还原为 0/0。
+- 轮 11（提交指纹 + 内核 trace 双通道）：`/tmp/gpufp11.{dt.out(2.0MB),trace.txt(266KB),time.txt,
+  open,done,check.err(空)}`、探针 `/tmp/dt_gpu11.d`、运行脚本 `/tmp/gpufp_run11.sh`、离线分析
+  `/tmp/analyze11.py`；归档 `~/.vermilion/gpufp-20261213/`（含 SHA256）。sysctl 已还原 0/0。
 
 ## 边界
 
