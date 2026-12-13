@@ -133,9 +133,32 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
   二选一证据指向 **drawable/帧提交完成**：帧 fence 由池内提交 signal、双槽轮转，每帧
   池提交 GPU 工作 →（8–16ms GPU 执行）→门控 wait 退休→present。h2/h4 的短桶等待为同池的
   帧内序同步（非门控）。
-- **遗留：** 具体门控 seq 的逐笔生产者链接（`s_tid[seq]` + "gate seq 是否即本线程最后提交"）——
-  轮 8 探针 /tmp/dt_gpu8.d 已备（gate 生产者 tid / 同线程判定 / lseq 等值），授权弹窗无人在场
-  未启动，待用户在场。
+- **遗留（已由轮 8 完成，见下）：** 具体门控 seq 的逐笔生产者链接（`s_tid[seq]` + "gate seq 是否即
+  本线程最后提交"）。
+
+### 轮 8（30s，门控 seq 逐笔生产者链接；用户全程拖窗）
+
+- **方法：** 在轮 7 基础上加 `s_tid[seq]=tid`（submit:return），wait 返回时记 `lw_sq[tid]=seq`；
+  present 入口判定 gate seq 的生产者 tid、是否等于 present 线程、`ls_sq[tid]==lw_sq[tid]`（gate 是否
+  即本线程最后一笔提交）。IB 内容读取已移除，`.err` 空；1s 行齐全，三窗均 ~290–330 subs/s、
+  230–270 waits/s、52–57 presents/s。
+- **门控与生产者（三窗同构）：**
+  - gate handle：t+7 h6=248/h5=97/h2=82；t+15 h6=236/h5=174/h2=25；t+23 h6=257/h5=182/h2=11
+    → **h5/h6 占 80–89%**，h2 次之（5–19%）。
+  - gate 生产者**只出现 5 个 worker 池 tid**（本轮池代号 205699/205701/234134/234136/234876；
+    轮 7 的 115081 系已换代，tid 6435 仍常驻）：单窗 45–122 笔/线程，每线程产出 h6/h5/h2 混合。
+  - **门控 fence 的生产者 ≠ present 线程：t+7 346/431（80%）、t+15 411/436（94%）、
+    t+23 439/454（97%）**；同线程时 gate seq 几乎总等于该线程最后一笔提交（84/85、25/25、15/15）。
+  - present 前本线程最后一笔：h4 占 79–95%（339/431、404/436、430/454），其余 h2/h5/h6；
+    间隔 4–16ms（8–16ms 主桶）。
+  - h4 生产者：6435 326（43%）+ 池 438（57%），复证轮 7 的 35–49%。
+- **判读：** 门控 fence 是 **WS 池内"该帧最后一笔 GPU 工作"的完成信号**——由池中任一 worker 的提交
+  产出，present 线程只是等待者（80–97% 跨线程）；同线程少数=「谁最后提交谁 present」的偶合。
+  **"drawable 完成 vs swapchain acquire" 二选一终结于 drawable/帧提交完成**：生产者是池内 RADV
+  提交、等待时长=GPU 退休时长（4–16ms）、退休后几十 µs 内 flip。每帧结构：池提交帧工作（信令
+  h5/h6 双槽乒乓）→（4–16ms GPU 执行）→任一 present 线程等到退休→flip。
+- **遗留：** h5/h6 交替与具体帧号的一一对应未直接验证（需事件级 trace，非聚合）；门控归因本身
+  已闭环。
 
 ## 判读
 
@@ -152,19 +175,20 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
    （帧 syncobj 乒乓），其中 ~90% 为 8–16ms，wait 退休后 ≤64µs 即 present。即 8–17ms 双峰的
    长模态就是 present 等待的帧 fence 退休时间；50fps=该 fence 的退休节拍。**生产者身份（轮 7）
    为正面结果**：门控 h5/h6 由 present 工作线程池自身提交 signal（n_waits 恒 0），指向
-   drawable/帧提交完成而非 acquire。尚未做：具体门控 seq 的逐笔 tid 链接（轮 8 探针已备，
-   待用户在场跑授权）。
+   drawable/帧提交完成而非 acquire。**逐笔生产者链接（轮 8）完成**：80–97% 的 present 门控
+   fence 由**另一条** worker 线程的提交 signal；同线程时 gate seq 几乎即其最后一笔提交。
+   门控归因闭环。
 
 ## 证据文件
 
 - 原始输出：`/tmp/dt_gpu.out`（轮 1 无标签）、`/tmp/dt_gpu2.out`（轮 2 带标签）、
   `/tmp/dt_gpu3.out`（轮 3，keyed printa 未带 key，明细不可用）、`/tmp/dt_gpu4.out`（轮 4）、
   `/tmp/dt_gpu5.out`（轮 5，ib_bytes 分档）、`/tmp/dt_gpu6.out`（轮 6，signal syncobj +
-  present 门控逐帧关联）、`/tmp/dt_gpu7.out`（轮 7，n_waits=0 + 生产者 tid/handle 指纹）。
-- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4/轮 6 为空；轮 7 仅 GPU-VA
+  present 门控逐帧关联）、`/tmp/dt_gpu7.out`（轮 7，n_waits=0 + 生产者 tid/handle 指纹）、
+  `/tmp/dt_gpu8.out`（轮 8，门控 seq 逐笔生产者链接）。
+- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4/轮 6/轮 8 为空；轮 7 仅 GPU-VA
   copyin invalid address（IB 内容指纹失败，非 dynvar drops）。
-- 脚本：`/tmp/dt_gpu{2..7}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
-  轮 8（生产者逐笔链接）探针 `/tmp/dt_gpu8.d|.sh` 尚未运行。
+- 脚本：`/tmp/dt_gpu{2..8}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
 
 ## 边界
 
