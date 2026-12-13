@@ -35,9 +35,14 @@ B-03：pass 内改用一次性旁路命令缓冲（`nvmtl_surfin_host_async`，n
   属预期设计边界。
 - 无回归：WS 45885 部署后连续 31 分钟；无 userspace_watchdog_timeout.spin / 新崩溃报告；recycling ON（4 knob 在）。
 
+## 冷启验收（12-13 09:48，boot D6293E0D）
+
+`coldboot-verify.sh` 全绿（0 FAIL / 0 WARN）：GPU_RUNTIME_READY（新收据在门控下通过）→ PRESENT_OBSERVED →
+DISPLAY_PATH_READY → END 0（09:49:05）；4 knob conf 本 boot 重写、allow list 保持 held、WS 2396 载入 4 knob 插件；
+早期 B-02 已拷 3 次、G13 6 行（正常开机量级）；无崩溃/看门狗。
+
 ## 待办
 
-- 冷启门控验收（重启一次：GPU_RUNTIME_READY → PRESENT_OBSERVED → METAL_LIST_HELD → END 0，新收据 17 行）。
 - 冷启通过后清理 `promote-b03-20261212-2245{14,31}`（失败轮备份）与 224824（转正回滚件，按惯例可留一版）。
 - 若后续想把剩余 CPU 回退也吃掉，需要重新设计同 cb 较早 B-02 填充与新 seed 之间的次序（当前 CPU 上传同样是
   在消费 cb 之前执行，语义一致；B-03 直上会引入旧帧覆盖新帧风险）。
