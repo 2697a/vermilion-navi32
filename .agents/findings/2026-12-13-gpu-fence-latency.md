@@ -160,6 +160,32 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
 - **遗留：** h5/h6 交替与具体帧号的一一对应未直接验证（需事件级 trace，非聚合）；门控归因本身
   已闭环。
 
+### 轮 9（30s，事件级逐帧 trace：gate 与帧的对应；用户全程拖窗）
+
+- **方法：** 事件级 printf + 离线对齐——submit 记录 seq/生产者/信号句柄；wait 返回输出
+  `W ts tid seq lat h`；present 入口输出 `P ts tid gate_seq gate_h gate_lat producer_tid last_submit_seq`。
+  **探针 bug：** last_submit_seq 字段恒 0（精简时漏掉 ls_* 赋值），本轮 lsq 不可用、相关对账作废；
+  其余字段有效（轮 8 的 ls_* 数据不受影响）。`.err` 空；1416 presents/28.0s=50.6/s；W 行 5895。
+- **核心结果 1——没有 h5/h6 逐帧乒乓：** gate handle 分布 **h5=1328（93.8%）、h6=63（4.4%）、h2=21（1.5%）、
+  h4=3、h7=1**；相邻帧同 handle 89.8%；h5 连续段最长 132 帧；h5-only 子序列相邻交替仅 7.2%，
+  lag-2 重复 92.7%；奇偶映射无结构。**轮 6–8 聚合里的 h5/h6 混合=运行期句柄绑定重绑定的过渡段，
+  不是双缓冲逐帧轮转。**
+- **核心结果 2——帧↔fence 由 seq 一一对应：** 1416 presents 有 1416 个不同 gate seq、100% 严格递增、
+  步长中位 4（2–9）——每帧的帧完成 fence 是**同一角色句柄上的新 seq**；句柄号是运行期绑定
+  （本窗稳态=h5；轮 6–8 的 h6 主导=同一角色绑定在 h6 的时段）。
+- **过渡形态：** h6 门控的 63 帧链尾**全部**为 `h4→h5→h6`（h5 等待中位 10.07ms、h6 10.01ms，先后都等）
+  ——绑定切换帧把新旧两个角色 fence 都等一遍；h2 门控的 21 帧链长=1（只有拷贝等待，无帧 fence 等待）。
+- **每帧时间线（相对上一 present，中位；帧间隔 19.25ms）：** 拷贝等待（h2）返回 **+0.60ms**；
+  本线程 GPU 提交（h4 信号）**≈+8.7ms**；帧末提交（h5 信号，另一 worker）**≈+8.9ms**；
+  h4 等待返回 **+18.32ms**；h5 等待返回 **+19.27ms ≈ present 时刻** → GPU 工作 ~10ms 贴满 19.25ms 周期，
+  退休即 flip。
+- **等待链：** slot0（门控）h5 1328/1416；slot1 h4 1327（中位 9.64ms）；slot2（=present 内拷贝等待）
+  h2 1261（中位 0.56ms）；last-W==gate 1416/1416 自洽。
+- **判读：** 修订轮 6 的"双缓冲乒乓"：实为**单帧完成角色信号量 + 每帧新 seq**；present 门控=等该帧
+  最后一笔 GPU 提交退休（10ms 级），退休即 flip。h5/h6 是同一角色的不同绑定实例，切换时过渡帧双等。
+- **边界：** 单个 28s 拖窗窗、静态壁纸；lsq bug 使"h4 等待是否本线程提交"本轮不可复核（待需要时补测）；
+  句柄号分配顺序不可跨会话推断。
+
 ## 判读
 
 1. HiDPI@100Hz 活跃期，WS 的 RADV 提交面：~250–330 submits/s、~220–260 waits/s，全部带 fence、
@@ -172,12 +198,13 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
    若 GPU 合成分段 ~10ms 与 CPU 段部分串行，≈19ms/帧 ≈ 50fps 观测周期——量级自洽。
 4. 已试判别器：IB-count（轮 4）与 ib_bytes（轮 5）皆负——WS 顶层提交全部 2–4 IB、≤4KB，
    两档同构；**signal syncobj 打标（轮 6）为正面结果**——present 门控 wait 集中在 h5/h6
-   （帧 syncobj 乒乓），其中 ~90% 为 8–16ms，wait 退休后 ≤64µs 即 present。即 8–17ms 双峰的
-   长模态就是 present 等待的帧 fence 退休时间；50fps=该 fence 的退休节拍。**生产者身份（轮 7）
-   为正面结果**：门控 h5/h6 由 present 工作线程池自身提交 signal（n_waits 恒 0），指向
-   drawable/帧提交完成而非 acquire。**逐笔生产者链接（轮 8）完成**：80–97% 的 present 门控
-   fence 由**另一条** worker 线程的提交 signal；同线程时 gate seq 几乎即其最后一笔提交。
-   门控归因闭环。
+   （帧完成角色句柄；轮 9 修订：非乒乓，单角色+每帧新 seq），其中 ~90% 为 8–16ms，wait 退休后
+   ≤64µs 即 present。即 8–17ms 双峰的长模态就是 present 等待的帧 fence 退休时间；50fps=该 fence
+   的退休节拍。**生产者身份（轮 7）为正面结果**：门控 h5/h6 由 present 工作线程池自身提交 signal
+   （n_waits 恒 0），指向 drawable/帧提交完成而非 acquire。**逐笔生产者链接（轮 8）完成**：80–97%
+   的 present 门控 fence 由**另一条** worker 线程的提交 signal；同线程时 gate seq 几乎即其最后一笔提交。
+   **轮 9 事件级修订：** 帧↔fence 由 seq 一一对应（1416/1416 唯一、严格递增、步长中位 4）；h5/h6
+   混合为绑定切换过渡（切换帧 h4→h5→h6 双等），非双缓冲轮转。门控归因闭环。
 
 ## 证据文件
 
@@ -185,10 +212,12 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
   `/tmp/dt_gpu3.out`（轮 3，keyed printa 未带 key，明细不可用）、`/tmp/dt_gpu4.out`（轮 4）、
   `/tmp/dt_gpu5.out`（轮 5，ib_bytes 分档）、`/tmp/dt_gpu6.out`（轮 6，signal syncobj +
   present 门控逐帧关联）、`/tmp/dt_gpu7.out`（轮 7，n_waits=0 + 生产者 tid/handle 指纹）、
-  `/tmp/dt_gpu8.out`（轮 8，门控 seq 逐笔生产者链接）。
-- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4/轮 6/轮 8 为空；轮 7 仅 GPU-VA
+  `/tmp/dt_gpu8.out`（轮 8，门控 seq 逐笔生产者链接）、`/tmp/dt_gpu9.out`（轮 9，事件级逐帧
+  P/W 行；lsq 字段恒 0 作废）。
+- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4/轮 6/轮 8/轮 9 为空；轮 7 仅 GPU-VA
   copyin invalid address（IB 内容指纹失败，非 dynvar drops）。
-- 脚本：`/tmp/dt_gpu{2..8}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
+- 脚本：`/tmp/dt_gpu{2..9}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
+  轮 9 离线分析脚本 `/tmp/analyze9{,b,c,d}.py`。
 
 ## 边界
 
