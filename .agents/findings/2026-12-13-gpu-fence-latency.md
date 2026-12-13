@@ -104,6 +104,39 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
   "最近未消费 wait"启发式（1:1 覆盖已由 gate 总数≈presents 验证）；未区分该 fence 是 drawable
   完成还是 swapchain acquire（按时机推断为完成门控：submit 后 8–16ms、退休即 present）。
 
+### 轮 7（30s，生产者提交身份指纹；用户全程拖窗）
+
+- **方法：** submit 入口增读 plan->waits（ptr@32、n@40），按 signal[0] 帧 handle 记录生产者 tid
+  （`@prod_tid[h0,tid]`）；present 入口把该线程最近未消费 wait（gate）与本线程最近一笔提交
+  （`ls_t/ls_h`）配对 → `@p_sub_h/@p_sub_gap`；尝试读 `ibs[0].va_start` 处首个 PM4 dword 做操作码
+  指纹。`dynvarsize=16m`，四个 8s 窗 submits 人均 ~300/s（无衰减）。
+- **IB 内容指纹失败（边界）：** `va_start` 是 GPU VA（0xffff8001…，对应 n48n_info.va_high_first=
+  0xFFFF8000_00000000），dtrace `copyin` 不可读——.err 每笔 submit 报
+  `invalid address (0xffff80010002b000) ... acd_kext_submit:entry`；操作码/首 IB 字节聚合全 key 0
+  作废。错误发生在该读取动作处，其前的指纹（handle/tid/waits 计数）均已生效。
+- **n_waits=0（全体提交，三段快照一致）：** WS 的 RADV 提交从不携带 waits——排序全在用户态
+  wait_seq（与"等待全走 backend_wait_seq"互证）。即不存在"带 acquire-wait 的提交"这种身份，
+  生产者只能按"谁 signal 了该 fence"判定。
+- **信号结构复证：** n_signals=2，signal[1]≡handle 3（2492/2492）；signal[0]=帧 handle。
+- **生产者面（t+15 窗，按 signal[0] 分区）：** 门控主角 h5/h6 **几乎只由 5 个 worker 池 tid
+  signal**（115081/125269/125938/126128/134645；tid 6435 各窗仅 3–9 笔 <2%）；h2 也仅 worker；
+  h4 由 6435（236/676≈35%，其余两窗 44–49%，≈0.5–1 笔/帧）与 worker 池共同 signal；
+  一次性 handle 8–20 仅部分窗口出现、之后收回 → 瞬时同步对象。6435 角色未验证（疑 WS 主线程）。
+- **present 前本线程最后一笔提交：** t+7 h4=360/h2=53/h5=2、t+15 h4=276/h2=142/h5=20/h6=4、
+  t+23 h4=279/h2=147/h5=36；submit→present 间隔 8–16ms 主桶（427/436、449/459）——present 线程
+  "提交→等 8–16ms→present"，与其门控 wait 起点同拍。
+- **等待面（t+15，按 seq 首 handle 分区，四块恰为全体 1724 的划分；h3 块=全体因每笔同时计入）：**
+  h5 356（323 @8–16ms）、h6 251（244 @8–16ms）、h4 631（303 长 + ~328 个 ≤2ms 短桶，双峰）、
+  h2 441（291 @0.5–1ms + 110 长，双峰）。
+- **判读：** 门控 fence h5/h6 的生产者=**present 工作线程池自身的提交**，非 tid 6435 的 h4 提交、
+  也非外部 swapchain acquire。结合轮 6（h5/h6 乒乓、退休即 present）——"drawable 完成 vs acquire"
+  二选一证据指向 **drawable/帧提交完成**：帧 fence 由池内提交 signal、双槽轮转，每帧
+  池提交 GPU 工作 →（8–16ms GPU 执行）→门控 wait 退休→present。h2/h4 的短桶等待为同池的
+  帧内序同步（非门控）。
+- **遗留：** 具体门控 seq 的逐笔生产者链接（`s_tid[seq]` + "gate seq 是否即本线程最后提交"）——
+  轮 8 探针 /tmp/dt_gpu8.d 已备（gate 生产者 tid / 同线程判定 / lseq 等值），授权弹窗无人在场
+  未启动，待用户在场。
+
 ## 判读
 
 1. HiDPI@100Hz 活跃期，WS 的 RADV 提交面：~250–330 submits/s、~220–260 waits/s，全部带 fence、
@@ -117,18 +150,21 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
 4. 已试判别器：IB-count（轮 4）与 ib_bytes（轮 5）皆负——WS 顶层提交全部 2–4 IB、≤4KB，
    两档同构；**signal syncobj 打标（轮 6）为正面结果**——present 门控 wait 集中在 h5/h6
    （帧 syncobj 乒乓），其中 ~90% 为 8–16ms，wait 退休后 ≤64µs 即 present。即 8–17ms 双峰的
-   长模态就是 present 等待的帧 fence 退休时间；50fps=该 fence 的退休节拍。剩余（如需更深）：
-   区分该 fence 的生产者提交身份（drawable 完成 vs swapchain acquire），或对帧 fence 的生产
-   submit 做事件级 trace（非聚合，注意 dynvarsize）。
+   长模态就是 present 等待的帧 fence 退休时间；50fps=该 fence 的退休节拍。**生产者身份（轮 7）
+   为正面结果**：门控 h5/h6 由 present 工作线程池自身提交 signal（n_waits 恒 0），指向
+   drawable/帧提交完成而非 acquire。尚未做：具体门控 seq 的逐笔 tid 链接（轮 8 探针已备，
+   待用户在场跑授权）。
 
 ## 证据文件
 
 - 原始输出：`/tmp/dt_gpu.out`（轮 1 无标签）、`/tmp/dt_gpu2.out`（轮 2 带标签）、
   `/tmp/dt_gpu3.out`（轮 3，keyed printa 未带 key，明细不可用）、`/tmp/dt_gpu4.out`（轮 4）、
   `/tmp/dt_gpu5.out`（轮 5，ib_bytes 分档）、`/tmp/dt_gpu6.out`（轮 6，signal syncobj +
-  present 门控逐帧关联）。
-- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4/轮 6 为空（无衰减）。
-- 脚本：`/tmp/dt_gpu{2..6}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
+  present 门控逐帧关联）、`/tmp/dt_gpu7.out`（轮 7，n_waits=0 + 生产者 tid/handle 指纹）。
+- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4/轮 6 为空；轮 7 仅 GPU-VA
+  copyin invalid address（IB 内容指纹失败，非 dynvar drops）。
+- 脚本：`/tmp/dt_gpu{2..7}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
+  轮 8（生产者逐笔链接）探针 `/tmp/dt_gpu8.d|.sh` 尚未运行。
 
 ## 边界
 
