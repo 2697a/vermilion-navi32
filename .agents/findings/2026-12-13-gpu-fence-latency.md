@@ -52,10 +52,28 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
   presents 集中在其中数条。
 - latency 分布与前轮一致：如 t+15 快照 8.4–16.8ms 422/859（49%）、0.5–1ms 384/859（45%）；
   晚段 0.5–1ms 占比升高（t+3 29% → t+15 45%）。
-- 第三轮（按键控 printa 的 30s 轮）尾部出现 **submits 衰减到 ~1–5/4s 而 presents 维持 ~52/s**
-  的异常；本轮未复现（尾部仍 ~210–240/s）。两轮用户操作差异未能对齐（是否真正停手/悬停动画在
-  光标下），**该异常未解释**，列为待查；但可确认 present 计数可脱离 RADV submit 独立存在
-  （present 由插件/kext 路径驱动），**presents/s 不是合成负载的代理**。
+- 第三轮（按键控 printa 的 30s 轮）尾部曾见 submits 衰减到 ~1–5/4s 而 presents 维持 ~52/s；
+  本轮未复现。**该衰减已在轮 5 归因为 dtrace 伪影**（见下），轮 3 尾段速率数据作废。
+
+### 轮 5（30s，按 ib_bytes 分档；用户全程持续拖窗）
+
+- 每笔 plan 的总 IB 字节（`n_ibs` × `ibs[i].ib_bytes`，i=0..3，守卫读取）只有 **512B–4KB**：
+  分桶 [512,1K) ~35%、[1K,2K) ~55%、[2K,4K) ~10%，**无任何 ≥4KB 的顶层提交**（n_ibs 2–4，
+  单 IB 仅 ~100–500B）。
+- 按 ib_bytes 分两档（≤1K / >1K）各看 latency：两档**同构双峰**——如 t+3 档1：0.5–1ms 160/382、
+  8.4–16.8ms 199/382；档2：0.5–1ms 104/526、8.4–16.8ms 286/526；t+11 同形（178/215、85/287）。
+  **ib_bytes 判别器为负**：8–17ms 模态不与"大顶层 IB"绑定，属系统性队列/流水延迟，重内容走
+  secondary/indirect buffer 或在此粒度不可见。
+- 尾段 submits 计数再次衰减（→ ~20–30/s，presents 恒 ~52–60/s），且用户确认全程在拖。
+  查 `.err`：轮 5 每间隔出现 `dtrace: N dynamic variable drops with non-empty dirty list`
+  （N 从 120 递增到 522），轮 3 同（92→509），并各有一次
+  `invalid address (0x10) in action #2 ... acd_kext_submit:return`。轮 2/轮 4 的 `.err` 为空、
+  也无衰减。**根因：按 seq 建的关联数组（`ts[]/scl[]/sib[]`）中从未被 wait 的 seq 条目从不
+  回收，动态变量空间耗尽后子句被整体丢弃**，submit/wait 计数假性衰减；present 子句简单不受
+  影响。故轮 3/轮 5 尾段速率不可信，**"present 可脱离合成独立空转 / presents/s 非代理"的推断
+  一并撤回**；两轮的主体数据（字节分档、双峰形状）取自存活样本，结论成立。
+- 修复方向（若需再跑）：`#pragma D option dynvarsize=16m` + tick 内对 `ts[]` 做清理，
+  且必须检查 `.err` 的 dropped 行数。
 
 ## 判读
 
@@ -67,16 +85,18 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
    进入同一分布）。
 3. 与已测 CPU/展示面数据合并：主线程 callback ~7.5ms/帧 + CD 完成链 ~1.4+1.1ms + present ~1ms，
    若 GPU 合成分段 ~10ms 与 CPU 段部分串行，≈19ms/帧 ≈ 50fps 观测周期——量级自洽。
-4. 下一步判别器（如需把 8–17ms 钉到 4K 合成这一笔）：
-   - 按首 IB 字节数（`ib_bytes` at plan->ibs[0]+16）分档，或总 IB 字节；
+4. 已试判别器：按 IB-count（轮 4）与按 ib_bytes（轮 5）分档均为负——WS 顶层提交全部 2–4 IB、
+   ≤4KB，两档同构，8–17ms 属系统性延迟。剩余判别器：
    - 按 signal syncobj handle / fence BO 打标，把 drawable 的提交与等待关联；
-   - 事件级 trace（非聚合）后与 presents 序列做逐帧相关。
+   - 事件级 trace（非聚合，注意 dynvarsize）后与 presents 序列做逐帧相关。
 
 ## 证据文件
 
 - 原始输出：`/tmp/dt_gpu.out`（轮 1 无标签）、`/tmp/dt_gpu2.out`（轮 2 带标签）、
-  `/tmp/dt_gpu3.out`（轮 3，keyed printa 未带 key，明细不可用）、`/tmp/dt_gpu4.out`（轮 4）。
-- 脚本：`/tmp/dt_gpu{2,3,4}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
+  `/tmp/dt_gpu3.out`（轮 3，keyed printa 未带 key，明细不可用）、`/tmp/dt_gpu4.out`（轮 4）、
+  `/tmp/dt_gpu5.out`（轮 5，ib_bytes 分档）。
+- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4 为空（无衰减）。
+- 脚本：`/tmp/dt_gpu{2,3,4,5}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
 
 ## 边界
 
