@@ -75,6 +75,35 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
 - 修复方向（若需再跑）：`#pragma D option dynvarsize=16m` + tick 内对 `ts[]` 做清理，
   且必须检查 `.err` 的 dropped 行数。
 
+### 轮 6（30s，signal syncobj 打标 + present 逐帧关联；用户全程拖窗）
+
+- **方法：** `acd_kext_submit:return` 读 plan->signals（ptr@48、n@56；元素 `struct acd_cs_sync`
+  24B：u32 handle@0、u64 point@8、bool timeline@16），守卫读前 4 个并打包进 seq_hp0/hp1；
+  `acd_kext_wait_seq:return` 按 seq→handle 归因 `@w_by_h[handle]=quantize(lat)`（每笔提交
+  signal 2 个 handle，故每次等待同时计入"恒有"的 handle 3 与该帧 handle）；present 入口用
+  该线程**最近未消费的 wait**（取用即清零）做逐帧门控归因：gate handle、门控 wait 时长、
+  wait 返回→present 间隔。`dynvarsize=16m`；`.err` 空、无 dynvar drops、6 个 4s 窗 submits
+  恒定 1167–1282/4s（无衰减，证实轮 3/5 尾段衰减确为伪影）。探针 /tmp/dt_gpu6.d/.sh。
+- **信号结构：** 全部提交 `n_signals=2`、`has_fence=1`（fence_handle 恒 1）。每笔恒信号
+  handle 3（全局）+ 一个帧 handle（常用 2/4/5/6/7；8+ 为每帧新建一次性 handle）。
+- **逐帧门控（核心）：** present 前最后未消费 wait 的 handle 分布——
+  t+3：h5=92、h6=85、h2=31、其他 5（共 213=presents）；t+15：h6=124、h5=86、h2=11；
+  t+19：h6=125、h5=51、h2=34；t+23：h6=145、h5=31、h2=29 → **83–91% 的 present 由
+  h5/h6（双缓冲帧 syncobj 乒乓）的门控 wait 放出**。
+- **门控 wait 时长：** t+3 192/213（90%）@8.4–16.8ms、200/213 ≥4ms；t+15 220/221 ≥4ms
+  （59@4–8ms + 161@8–16ms）；t+19 207/212、t+23 205/209 @8–16ms。
+- **wait 返回→present：** t+3 163/212 ≤64µs、192/213 ≤131µs；t+15 164/221 ≤32µs ——
+  门控 fence 一退休，present 在几十 µs 内立即提交。
+- **按 handle 时长（t+3）：** h5 167/183、h6 81/95 @8–16ms（~90%）；h2 多数 @0.5–1ms；
+  全局 h3 440/897 @8–16ms（=全体双峰，与轮 2–5 一致）。
+- **判读：** 8–17ms 双峰的**长模态 = present 等待的帧 fence**：WS present 工作线程每帧阻塞在
+  帧 syncobj 上等该帧最后提交的 GPU 工作退休，退休后立即 flip；~50fps 节拍=帧 fence 退休节拍，
+  GPU 流水常驻深度≈1 个显示周期。结合轮 4/5（全部 ≤4KB、两档同构）——延迟为系统性队列占用，
+  不绑大顶层 IB，与「GPU 侧 4K 合成 ~10ms+ 常驻」相符。
+- **边界：** handle 块重叠（每次等待同时计入 h3+帧 handle，各块互不独立）；present 门控为
+  "最近未消费 wait"启发式（1:1 覆盖已由 gate 总数≈presents 验证）；未区分该 fence 是 drawable
+  完成还是 swapchain acquire（按时机推断为完成门控：submit 后 8–16ms、退休即 present）。
+
 ## 判读
 
 1. HiDPI@100Hz 活跃期，WS 的 RADV 提交面：~250–330 submits/s、~220–260 waits/s，全部带 fence、
@@ -85,18 +114,21 @@ t+27 | 223 | 1162 | 886 | 886 | 0 | 0 | 0
    进入同一分布）。
 3. 与已测 CPU/展示面数据合并：主线程 callback ~7.5ms/帧 + CD 完成链 ~1.4+1.1ms + present ~1ms，
    若 GPU 合成分段 ~10ms 与 CPU 段部分串行，≈19ms/帧 ≈ 50fps 观测周期——量级自洽。
-4. 已试判别器：按 IB-count（轮 4）与按 ib_bytes（轮 5）分档均为负——WS 顶层提交全部 2–4 IB、
-   ≤4KB，两档同构，8–17ms 属系统性延迟。剩余判别器：
-   - 按 signal syncobj handle / fence BO 打标，把 drawable 的提交与等待关联；
-   - 事件级 trace（非聚合，注意 dynvarsize）后与 presents 序列做逐帧相关。
+4. 已试判别器：IB-count（轮 4）与 ib_bytes（轮 5）皆负——WS 顶层提交全部 2–4 IB、≤4KB，
+   两档同构；**signal syncobj 打标（轮 6）为正面结果**——present 门控 wait 集中在 h5/h6
+   （帧 syncobj 乒乓），其中 ~90% 为 8–16ms，wait 退休后 ≤64µs 即 present。即 8–17ms 双峰的
+   长模态就是 present 等待的帧 fence 退休时间；50fps=该 fence 的退休节拍。剩余（如需更深）：
+   区分该 fence 的生产者提交身份（drawable 完成 vs swapchain acquire），或对帧 fence 的生产
+   submit 做事件级 trace（非聚合，注意 dynvarsize）。
 
 ## 证据文件
 
 - 原始输出：`/tmp/dt_gpu.out`（轮 1 无标签）、`/tmp/dt_gpu2.out`（轮 2 带标签）、
   `/tmp/dt_gpu3.out`（轮 3，keyed printa 未带 key，明细不可用）、`/tmp/dt_gpu4.out`（轮 4）、
-  `/tmp/dt_gpu5.out`（轮 5，ib_bytes 分档）。
-- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4 为空（无衰减）。
-- 脚本：`/tmp/dt_gpu{2,3,4,5}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
+  `/tmp/dt_gpu5.out`（轮 5，ib_bytes 分档）、`/tmp/dt_gpu6.out`（轮 6，signal syncobj +
+  present 门控逐帧关联）。
+- `.err` 判别：轮 3/轮 5 有 dynamic-variable drops；轮 2/轮 4/轮 6 为空（无衰减）。
+- 脚本：`/tmp/dt_gpu{2..6}.d|.sh`；均已归档 `~/.vermilion/gpu-fence-20261213/`（含 SHA256）。
 
 ## 边界
 
