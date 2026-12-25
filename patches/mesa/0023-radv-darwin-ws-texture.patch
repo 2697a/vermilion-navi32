@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Sat, 19 Dec 2026 14:34:00 +0800
+Subject: [PATCH] radv/darwin: scope compositor requests to one private texture
+
+SPDX-License-Identifier: MIT
+
+Negotiate both BO policy features before tagging a single synchronous
+allocation. Require a matching byte count, domain and kernel placement
+proof. All other calls preserve the existing begin/end contract.
+
+diff --git a/include/darwin/navi48_native_abi.h b/include/darwin/navi48_native_abi.h
+--- a/include/darwin/navi48_native_abi.h
++++ b/include/darwin/navi48_native_abi.h
+@@ -196,6 +196,8 @@
+ /* PhxBringup BoCreate (selector 3) policy extension. Test QueryInfo.flags before use.
+  * POLICY_ACK is only meaningful for BoCreate. Bit 3 on BoImportHost keeps its old meaning. */
+ #define N48N_INFO_BO_POLICY           (1u << 4)
++#define N48N_INFO_WS_PRIVATE_POLICY   (1u << 5)
++#define N48N_BO_WS_TEXTURE           (1ull << 28)
+ #define N48N_BO_FORCE_SYSTEM          (1ull << 29)
+ #define N48N_BO_PREFER_PRIVATE_VRAM   (1ull << 30)
+ #define N48N_PLACED_POLICY_ACK        (1u << 3)
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -138,6 +138,7 @@
+  * A failed begin does not open a scope. A successful end confirms placement
+  * only. Callers must check the VkResult independently and free unused memory. */
+ int radv_darwin_private_begin(void);
++int radv_darwin_ws_texture_begin(uint64_t expected_bytes);
+ int radv_darwin_private_end(void);
+ 
+ struct acd_bo_created {
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -313,22 +313,40 @@
+ };
+ static _Thread_local enum acd_private_phase acd_private_phase;
+ 
+-__attribute__((visibility("default"))) int
+-radv_darwin_private_begin(void)
++static _Thread_local uint64_t acd_ws_texture_bytes;
++
++static int
++acd_private_begin(bool ws, uint64_t bytes)
+ {
+    if (acd_private_phase != ACD_PRIVATE_IDLE) {
+       acd_private_phase = ACD_PRIVATE_REJECTED;
+       return 0;
+    }
++   if (ws && (!bytes || bytes > (64ull << 20)))
++      return 0;
++   acd_ws_texture_bytes = ws ? bytes : 0;
+    acd_private_phase = ACD_PRIVATE_ARMED;
+    return 1;
+ }
+ 
+ __attribute__((visibility("default"))) int
++radv_darwin_private_begin(void)
++{
++   return acd_private_begin(false, 0);
++}
++
++__attribute__((visibility("default"))) int
++radv_darwin_ws_texture_begin(uint64_t expected_bytes)
++{
++   return acd_private_begin(true, expected_bytes);
++}
++
++__attribute__((visibility("default"))) int
+ radv_darwin_private_end(void)
+ {
+    bool verified = acd_private_phase == ACD_PRIVATE_VERIFIED;
+    acd_private_phase = ACD_PRIVATE_IDLE;
++   acd_ws_texture_bytes = 0;
+    return verified;
+ }
+ 
+@@ -341,9 +359,13 @@
+    }
+ 
+    acd_private_phase = ACD_PRIVATE_PENDING;
++   const uint64_t ws_hints = N48N_GEM_VM_ALWAYS_VALID | N48N_GEM_EXPLICIT_SYNC;
++   if (acd_ws_texture_bytes && (in->bo_size != acd_ws_texture_bytes ||
++                                (in->domain_flags & ~ws_hints) != N48N_GEM_NO_CPU_ACCESS))
++      return false;
+    const uint64_t excluded = N48N_GEM_CPU_ACCESS_REQUIRED | N48N_GEM_CP_MQD_GFX9 | N48N_GEM_ENCRYPTED |
+                              N48N_GEM_PREEMPTIBLE | N48N_GEM_VIRTIO_SHARED | N48N_BO_FORCE_SYSTEM |
+-                             N48N_BO_PREFER_PRIVATE_VRAM;
++                             N48N_BO_PREFER_PRIVATE_VRAM | N48N_BO_WS_TEXTURE;
+    /* RADV adds GTT to a VRAM request to permit spill. Keep that fallback
+     * and require NO_CPU_ACCESS up front for a mixed-domain private heap. */
+    const bool spill = in->domains == (N48N_GEM_DOMAIN_VRAM | N48N_GEM_DOMAIN_GTT) &&
+@@ -351,9 +373,10 @@
+    if ((!spill && in->domains != N48N_GEM_DOMAIN_VRAM) || !in->bo_size || (in->domain_flags & excluded))
+       return false;
+ 
++   const uint32_t needed = N48N_INFO_BO_POLICY | (acd_ws_texture_bytes ? N48N_INFO_WS_PRIVATE_POLICY : 0);
+    struct n48n_info info;
+    return !acd_kext_query_info(k, &info) && info.abi_version == N48N_ABI_VERSION &&
+-          (info.flags & (N48N_INFO_BO_POLICY | N48N_INFO_HUNG)) == N48N_INFO_BO_POLICY &&
++          (info.flags & (needed | N48N_INFO_HUNG)) == needed &&
+           acd_private_phase == ACD_PRIVATE_PENDING;
+ }
+ 
+@@ -367,6 +390,8 @@
+    if (request) {
+       tagged = *in;
+       tagged.domain_flags |= N48N_GEM_NO_CPU_ACCESS | N48N_BO_PREFER_PRIVATE_VRAM;
++      if (acd_ws_texture_bytes)
++         tagged.domain_flags |= N48N_BO_WS_TEXTURE;
+       in = &tagged;
+    }
+    int r = kcall(k, ACD_SEL_BO_CREATE, NULL, 0, in, sizeof(*in), sout, &nout, NULL, NULL);
+@@ -381,9 +406,14 @@
+    if (request && acd_private_phase == ACD_PRIVATE_PENDING) {
+       /* Domain 4 and HI_POOL alone also describe fallback system pages. */
+       const uint32_t proof = N48N_PLACED_POLICY_ACK | N48N_PLACED_PRIVATE_VRAM;
+-      if (sout[1] >= in->bo_size && sout[2] == N48N_GEM_DOMAIN_VRAM && sout[3] <= UINT32_MAX &&
+-          (out->bits & (proof | N48N_PLACED_CPU_MAPPABLE)) == proof)
++      if (acd_ws_texture_bytes) {
++         if (sout[1] == acd_ws_texture_bytes && sout[2] == N48N_GEM_DOMAIN_VRAM &&
++             sout[3] == (proof | N48N_PLACED_HI_POOL | N48N_PLACED_ZEROED))
++            acd_private_phase = ACD_PRIVATE_VERIFIED;
++      } else if (sout[1] >= in->bo_size && sout[2] == N48N_GEM_DOMAIN_VRAM && sout[3] <= UINT32_MAX &&
++                 (out->bits & (proof | N48N_PLACED_CPU_MAPPABLE)) == proof) {
+          acd_private_phase = ACD_PRIVATE_VERIFIED;
++      }
+    }
+    return 0;
+ }

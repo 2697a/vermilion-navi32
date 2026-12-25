@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Sat, 19 Dec 2026 00:00:00 +0000
+Subject: [PATCH] radv/darwin: confirm one private placement on the allocating thread
+
+SPDX-License-Identifier: MIT
+
+The optional scope is local to a synchronous caller. It preserves the
+existing per-client admission check and requires positive confirmation
+of the actual BO location. Unknown kernels receive the old create input.
+
+diff --git a/include/darwin/navi48_native_abi.h b/include/darwin/navi48_native_abi.h
+index 0ca139d..7e15e2a 100644
+--- a/include/darwin/navi48_native_abi.h
++++ b/include/darwin/navi48_native_abi.h
+@@ -193,6 +193,13 @@ struct n48n_info {                 /* 192 B */
+ #define N48N_INFO_HUNG          (1u << 0)
+ #define N48N_INFO_S1B_POSITIVE  (1u << 1)
+ #define N48N_INFO_VCN (1u << 3)
++/* PhxBringup BoCreate (selector 3) policy extension. Test QueryInfo.flags before use.
++ * POLICY_ACK is only meaningful for BoCreate. Bit 3 on BoImportHost keeps its old meaning. */
++#define N48N_INFO_BO_POLICY           (1u << 4)
++#define N48N_BO_FORCE_SYSTEM          (1ull << 29)
++#define N48N_BO_PREFER_PRIVATE_VRAM   (1ull << 30)
++#define N48N_PLACED_POLICY_ACK        (1u << 3)
++#define N48N_PLACED_PRIVATE_VRAM      (1u << 4)
+ #define N48N_INFO_NATIVE_BOOT   (1u << 2)
+ /* ABI 1.10 (kext 0.0.640): n48n_info.reserved[] words (an older kext leaves them 0, which reads as "no budget reported").
+  *   reserved[0],[1] = native write counter (diagnostic)   reserved[2] = ABI minor (1.1)
+diff --git a/src/amd/common/darwin/ac_darwin_kext.c b/src/amd/common/darwin/ac_darwin_kext.c
+index 88b7500..c3ae05c 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.c
++++ b/src/amd/common/darwin/ac_darwin_kext.c
+@@ -301,11 +301,74 @@ acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, ui
+    return sz == count * sizeof(uint32_t) ? 0 : -EIO;
+ }
+ 
++/* The optional NVMTL path is synchronous. No thread besides the caller
++ * inherits a preference. A cache hit, nested call, retry or split allocation
++ * cannot establish that the returned VkDeviceMemory is the requested BO. */
++enum acd_private_phase {
++   ACD_PRIVATE_IDLE,
++   ACD_PRIVATE_ARMED,
++   ACD_PRIVATE_PENDING,
++   ACD_PRIVATE_VERIFIED,
++   ACD_PRIVATE_REJECTED,
++};
++static _Thread_local enum acd_private_phase acd_private_phase;
++
++__attribute__((visibility("default"))) int
++radv_darwin_private_begin(void)
++{
++   if (acd_private_phase != ACD_PRIVATE_IDLE) {
++      acd_private_phase = ACD_PRIVATE_REJECTED;
++      return 0;
++   }
++   acd_private_phase = ACD_PRIVATE_ARMED;
++   return 1;
++}
++
++__attribute__((visibility("default"))) int
++radv_darwin_private_end(void)
++{
++   bool verified = acd_private_phase == ACD_PRIVATE_VERIFIED;
++   acd_private_phase = ACD_PRIVATE_IDLE;
++   return verified;
++}
++
++static bool
++acd_private_request(struct acd_kext *k, const struct n48n_gem_create_in *in)
++{
++   if (acd_private_phase != ACD_PRIVATE_ARMED) {
++      acd_private_phase = ACD_PRIVATE_REJECTED;
++      return false;
++   }
++
++   acd_private_phase = ACD_PRIVATE_PENDING;
++   const uint64_t excluded = N48N_GEM_CPU_ACCESS_REQUIRED | N48N_GEM_CP_MQD_GFX9 | N48N_GEM_ENCRYPTED |
++                             N48N_GEM_PREEMPTIBLE | N48N_GEM_VIRTIO_SHARED | N48N_BO_FORCE_SYSTEM |
++                             N48N_BO_PREFER_PRIVATE_VRAM;
++   /* RADV adds GTT to a VRAM request to permit spill. Keep that fallback
++    * and require NO_CPU_ACCESS up front for a mixed-domain private heap. */
++   const bool spill = in->domains == (N48N_GEM_DOMAIN_VRAM | N48N_GEM_DOMAIN_GTT) &&
++                      (in->domain_flags & N48N_GEM_NO_CPU_ACCESS);
++   if ((!spill && in->domains != N48N_GEM_DOMAIN_VRAM) || !in->bo_size || (in->domain_flags & excluded))
++      return false;
++
++   struct n48n_info info;
++   return !acd_kext_query_info(k, &info) && info.abi_version == N48N_ABI_VERSION &&
++          (info.flags & (N48N_INFO_BO_POLICY | N48N_INFO_HUNG)) == N48N_INFO_BO_POLICY &&
++          acd_private_phase == ACD_PRIVATE_PENDING;
++}
++
+ int
+ acd_kext_bo_create(struct acd_kext *k, const struct n48n_gem_create_in *in, struct acd_bo_created *out)
+ {
+    uint64_t sout[4] = {0};
+    uint32_t nout = 4;
++   struct n48n_gem_create_in tagged;
++   bool request = acd_private_phase != ACD_PRIVATE_IDLE && acd_private_request(k, in);
++   if (request) {
++      tagged = *in;
++      tagged.domain_flags |= N48N_GEM_NO_CPU_ACCESS | N48N_BO_PREFER_PRIVATE_VRAM;
++      in = &tagged;
++   }
+    int r = kcall(k, ACD_SEL_BO_CREATE, NULL, 0, in, sizeof(*in), sout, &nout, NULL, NULL);
+    if (r)
+       return r;
+@@ -315,6 +378,13 @@ acd_kext_bo_create(struct acd_kext *k, const struct n48n_gem_create_in *in, stru
+    out->size = sout[1];
+    out->domain = (uint32_t)sout[2];
+    out->bits = (uint32_t)sout[3];
++   if (request && acd_private_phase == ACD_PRIVATE_PENDING) {
++      /* Domain 4 and HI_POOL alone also describe fallback system pages. */
++      const uint32_t proof = N48N_PLACED_POLICY_ACK | N48N_PLACED_PRIVATE_VRAM;
++      if (sout[1] >= in->bo_size && sout[2] == N48N_GEM_DOMAIN_VRAM && sout[3] <= UINT32_MAX &&
++          (out->bits & (proof | N48N_PLACED_CPU_MAPPABLE)) == proof)
++         acd_private_phase = ACD_PRIVATE_VERIFIED;
++   }
+    return 0;
+ }
+ 
+diff --git a/src/amd/common/darwin/ac_darwin_kext.h b/src/amd/common/darwin/ac_darwin_kext.h
+index b5c6832..2d25528 100644
+--- a/src/amd/common/darwin/ac_darwin_kext.h
++++ b/src/amd/common/darwin/ac_darwin_kext.h
+@@ -133,6 +133,13 @@ int acd_kext_hello(struct acd_kext *k, struct acd_hello *out);
+ int acd_kext_query_info(struct acd_kext *k, struct n48n_info *info);
+ int acd_kext_read_regs(struct acd_kext *k, uint32_t dword_offset, uint32_t count, uint32_t *vals);
+ 
++/* Optional Darwin ICD exports. Bracket one synchronous private vkAllocateMemory
++ * on the same thread. Pair each successful begin with end, including on errors.
++ * A failed begin does not open a scope. A successful end confirms placement
++ * only. Callers must check the VkResult independently and free unused memory. */
++int radv_darwin_private_begin(void);
++int radv_darwin_private_end(void);
++
+ struct acd_bo_created {
+    uint32_t handle;
+    uint64_t size;

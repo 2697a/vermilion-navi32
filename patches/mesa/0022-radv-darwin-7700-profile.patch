@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vermilion contributors <vermilion@example.invalid>
+Date: Sat, 19 Dec 2026 00:00:00 +0000
+Subject: [PATCH] radv/darwin: distinguish this 12 GiB Navi 32 board from the RX 7800 XT
+
+SPDX-License-Identifier: MIT
+
+The existing 0x747e profile is retained for all other boards.
+Select a second record for AMD 0x747e revision 0xff and 12288 MiB.
+Device fields match the 440-byte RX 7700 XT Linux DEV_INFO capture
+and the deployed RADV profile. The canned limits match the latter.
+
+diff --git a/src/amd/common/amdgpu_devices.c b/src/amd/common/amdgpu_devices.c
+index 0d1a8ce..6c70ee4 100644
+--- a/src/amd/common/amdgpu_devices.c
++++ b/src/amd/common/amdgpu_devices.c
+@@ -2446,6 +2446,133 @@ const struct amdgpu_device amdgpu_devices[] = {
+          },
+       },
+    },
++   {
++      .name = "navi32_7700",
++      .radeon_family = CHIP_NAVI32,
++      .hw_ip_gfx = {
++         .hw_ip_version_major = 11,
++         .hw_ip_version_minor = 3,
++         .capabilities_flags = UINT64_C(0),
++         .ib_start_alignment = 32,
++         .ib_size_alignment = 32,
++         .available_rings = 0x1,
++         .ip_discovery_version = 0xb0003,
++      },
++      .hw_ip_compute = {
++         .hw_ip_version_major = 11,
++         .hw_ip_version_minor = 3,
++         .capabilities_flags = UINT64_C(0),
++         .ib_start_alignment = 32,
++         .ib_size_alignment = 32,
++         .available_rings = 0xf,
++         .ip_discovery_version = 0xb0003,
++      },
++      /* gc_11_0_3_{pfp,me,mec}.bin, ucode_version / feature_version read from the files' headers */
++      .fw_gfx_me = {
++         .ver = 2420,
++         .feature = 29,
++      },
++      .fw_gfx_pfp = {
++         .ver = 2580,
++         .feature = 29,
++      },
++      .fw_gfx_mec = {
++         .ver = 2650,
++         .feature = 29,
++      },
++      .mmr_regs = {
++         0x263e, 0xffffffff, 0x00000444,
++      },
++      .mmr_reg_count = 1,
++      .dev = {
++         .device_id = 0x747e,
++         .chip_rev = 0x00,
++         .external_rev = 0x20,
++         .pci_rev = 0xff,
++         .family = AMDGPU_FAMILY_GC_11_0_0,
++         .num_shader_engines = 3,
++         .num_shader_arrays_per_engine = 2,
++         .gpu_counter_freq = 100000,
++         .max_engine_clock = UINT64_C(2276000),
++         .max_memory_clock = UINT64_C(1124000),
++         .cu_active_number = 54,
++         .cu_ao_mask = 0x0,
++         .cu_bitmap = {
++            { 0x3ff, 0x3fc, 0x0, 0x0, },
++            { 0x3ff, 0x0ff, 0x0, 0x0, },
++            { 0x3ff, 0x0ff, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++         },
++         .enabled_rb_pipes_mask = 0xfff,
++         .num_rb_pipes = 12,
++         .num_hw_gfx_contexts = 8,
++         .pcie_gen = 4,
++         .ids_flags = UINT64_C(0x10),
++         .virtual_address_offset = UINT64_C(0x10000),
++         .virtual_address_max = UINT64_C(0x800000000000),
++         .virtual_address_alignment = 4096,
++         .pte_fragment_size = 2097152,
++         .gart_page_size = 4096,
++         .ce_ram_size = 0,
++         .vram_type = 9,
++         .vram_bit_width = 192,
++         .vce_harvest_config = 0,
++         .gc_double_offchip_lds_buf = 0,
++         .prim_buf_gpu_addr = UINT64_C(0),
++         .pos_buf_gpu_addr = UINT64_C(0),
++         .cntl_sb_buf_gpu_addr = UINT64_C(0),
++         .param_buf_gpu_addr = UINT64_C(0),
++         .prim_buf_size = 0,
++         .pos_buf_size = 0,
++         .cntl_sb_buf_size = 0,
++         .param_buf_size = 0,
++         .wave_front_size = 32,
++         .num_shader_visible_vgprs = 1536,
++         .num_cu_per_sh = 10,
++         .num_tcc_blocks = 16,
++         .gs_vgt_table_depth = 32,
++         .gs_prim_buffer_depth = 1792,
++         .max_gs_waves_per_vgt = 32,
++         .pcie_num_lanes = 16,
++         .cu_ao_bitmap = {
++            { 0x0, 0x0, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++            { 0x0, 0x0, 0x0, 0x0, },
++         },
++         .high_va_offset = UINT64_C(0xffff800000000000),
++         .high_va_max = UINT64_C(0xffffffffffbf0000),
++         .pa_sc_tile_steering_override = 0,
++         .tcc_disabled_mask = UINT64_C(0x50a0),
++         .min_engine_clock = UINT64_C(500000),
++         .min_memory_clock = UINT64_C(96000),
++         .tcp_cache_size = 32,
++         .num_sqc_per_wgp = 1,
++         .sqc_data_cache_size = 16,
++         .sqc_inst_cache_size = 32,
++         .gl1c_cache_size = 256,
++         .gl2c_cache_size = 4096,
++         .mall_size = UINT64_C(50331648),
++         .enabled_rb_pipes_mask_hi = 0,
++      },
++      .mem = {
++         .vram = {
++            .total_heap_size = UINT64_C(12884901888),
++            .usable_heap_size = UINT64_C(12348030976),
++            .max_allocation = UINT64_C(268435456),
++         },
++         .cpu_accessible_vram = {
++            .total_heap_size = UINT64_C(268435456),
++            .usable_heap_size = UINT64_C(268435456),
++            .max_allocation = UINT64_C(268435456),
++         },
++         .gtt = {
++            .total_heap_size = UINT64_C(268435456),
++            .usable_heap_size = UINT64_C(268435456),
++            .max_allocation = UINT64_C(268435456),
++         },
++      },
++   },
+    {
+       .name = "navi33",
+       .radeon_family = CHIP_NAVI33,
+diff --git a/src/amd/common/darwin/ac_darwin_drm.c b/src/amd/common/darwin/ac_darwin_drm.c
+index 3e8f3e1..6ca5b01 100644
+--- a/src/amd/common/darwin/ac_darwin_drm.c
++++ b/src/amd/common/darwin/ac_darwin_drm.c
+@@ -9,6 +9,7 @@
+ #include "ac_darwin_budget.h"
+ 
+ #include <errno.h>
++#include <CoreFoundation/CFNumber.h>
+ #include <IOKit/IOKitLib.h>
+ #include <os/log.h>
+ #include <pthread.h>
+@@ -111,6 +112,13 @@ find_canned(const char *name);
+ /* The PCI device id of the card under the accelerator (0x744c = Navi 31, 0x747e = Navi 32); 0xffffffff until the
+  * registry has been read once. */
+ static uint32_t acd_accel_device_id = 0xffffffff;
++static bool acd_is_7700;
++
++static bool
++acd_navi32_7700(uint32_t vendor, uint32_t device, uint32_t revision, int64_t total_mb)
++{
++   return vendor == 0x1002 && device == 0x747e && revision == 0xff && total_mb == 12288;
++}
+ 
+ static int
+ acd_navi31_pci_revision(void)
+@@ -140,8 +148,16 @@ acd_navi31_pci_revision(void)
+             if (key)
+                CFRelease(key);
+          }
+-         if ((v[0] & 0xffff) == 0x1002 && (v[1] & 0xffff) == 0x747e)
++         if ((v[0] & 0xffff) == 0x1002 && (v[1] & 0xffff) == 0x747e) {
+             acd_accel_device_id = 0x747e;
++            CFTypeRef total = IORegistryEntryCreateCFProperty(pci, CFSTR("VRAM,totalMB"), kCFAllocatorDefault, 0);
++            int64_t mb = 0;
++            if (total && CFGetTypeID(total) == CFNumberGetTypeID() &&
++                CFNumberGetValue((CFNumberRef)total, kCFNumberSInt64Type, &mb))
++               acd_is_7700 = acd_navi32_7700(v[0], v[1], v[2], mb);
++            if (total)
++               CFRelease(total);
++         }
+          if ((v[0] & 0xffff) == 0x1002 && ((v[1] & 0xffff) == 0x744c || (v[1] & 0xffff) == 0x747e))
+             r = v[2] & 0xff;
+          IOObjectRelease(pci);
+@@ -161,7 +177,7 @@ acd_canned_device(void)
+    /* Navi 32 (RX 7800 XT / RX 7700 XT): GC 11.0.3, 3 SE, 60 CU, 12 RB pipes - a profile of its own */
+    (void)acd_navi31_pci_revision();
+    if (acd_accel_device_id == 0x747e)
+-      return find_canned("navi32_xt");
++      return find_canned(acd_is_7700 ? "navi32_7700" : "navi32_xt");
+    /* navi31 fork: the card's own profile; an unknown revision keeps the RX 7900 XT's, as before */
+    return find_canned(acd_navi31_pci_revision() == 0xc8 ? "navi31" : "navi31_xt");
+ }
+@@ -460,6 +476,8 @@ acd_get_marketing_name(acd_device_handle dev)
+       return "AMD Radeon 780M Graphics";
+    if (!strcmp(dev->canned->name, "navi31_xt"))
+       return "AMD Radeon RX 7900 XT";
++   if (!strcmp(dev->canned->name, "navi32_7700"))
++      return "AMD Radeon RX 7700 XT";
+    if (!strcmp(dev->canned->name, "navi32_xt"))
+       return "AMD Radeon RX 7800 XT";
+    if (!strcmp(dev->canned->name, "navi31"))
