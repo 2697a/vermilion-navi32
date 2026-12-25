@@ -51,9 +51,11 @@ static void nvmtl_surfin_reap(void)
 {
     nvmtl_asyncup *done[NVMTL_SURFIN_N]; unsigned nd = 0;
     pthread_mutex_lock(&g_asyncup_mutex);
-    for (unsigned i = 0; i < g_surfin_n;) {
+    for (unsigned i = 0; g_state == 1 && i < g_surfin_n;) {
         nvmtl_asyncup *au = g_surfin[i].au;
-        if (pvkWaitForFences(g_dev, 1, &au->infl.fence, VK_TRUE, 0) == VK_SUCCESS) {
+        VkResult status = pvkWaitForFences(g_dev, 1, &au->infl.fence, VK_TRUE, 0);
+        if (status == VK_ERROR_DEVICE_LOST) { g_state = -1; break; }
+        if (status == VK_SUCCESS) {
             g_surfin[i].img->up_token = 0; done[nd++] = au;
             g_surfin_bytes -= g_surfin[i].bytes; g_surfin[i] = g_surfin[--g_surfin_n];
         } else i++;
@@ -71,7 +73,7 @@ static int nvmtl_surfin_async(nvk_queue *q, nvk_image *img, const void *src, siz
     const size_t tight = (size_t)cols * bpp, bytes = tight * (size_t)rows;
     nvmtl_surfin_reap();
     // the previous upload of this image must land before this one overwrites it (normally long done: no wait)
-    nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
+    if (nvmtl_vk_image_upload_barrier(img)) return -1;
     pthread_mutex_lock(&g_asyncup_mutex);
     const int room = g_surfin_n < NVMTL_SURFIN_N && g_surfin_bytes + bytes <= NVMTL_SURFIN_CAP;
     pthread_mutex_unlock(&g_asyncup_mutex);
@@ -98,16 +100,18 @@ static int nvmtl_surfin_async(nvk_queue *q, nvk_image *img, const void *src, siz
         VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)img->img, range };
     pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &toRead);
     img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    if (nvmtl_vk_submit_begin_at(c, &au->infl, "surface upload async")) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
+    const int submitted = nvmtl_asyncup_submit(img, c, au, "surface upload async");
+    if (submitted == -2) return -1; // uncertain completion owns the allocation
+    if (submitted) { nvmtl_vk_buffer_destroy(&au->stage); free(au); return -1; }
     pthread_mutex_lock(&g_asyncup_mutex);
     if (g_surfin_n >= NVMTL_SURFIN_N) {   // another thread filled the table since the check: this one waits after all
         pthread_mutex_unlock(&g_asyncup_mutex);
-        nvmtl_asyncup_finish((uint64_t)(uintptr_t)au); g_surfin_sync++;
-        return 0;
+        g_surfin_sync++;
+        int failed = nvmtl_asyncup_finish((uint64_t)(uintptr_t)au);
+        nvmtl_asyncup_store(img, failed ? UINT64_MAX-1 : 0);
+        return failed ? -1 : 0;
     }
-    nvmtl_up_state s = { img->up_token };
-    nvmtl_up_set(&s, (uint64_t)(uintptr_t)au);
-    img->up_token = s.infl;
+    nvmtl_asyncup_store_locked(img, (uint64_t)(uintptr_t)au);
     g_surfin[g_surfin_n].img = img; g_surfin[g_surfin_n].au = au; g_surfin[g_surfin_n].bytes = bytes;
     g_surfin_n++; g_surfin_bytes += bytes;
     pthread_mutex_unlock(&g_asyncup_mutex);
@@ -125,7 +129,7 @@ int nvmtl_surfin_host_async(nvk_queue *q, nvk_image *img, nvk_buffer *host, size
     if (!q || !img || !host || !host->buf) return -1;
     nvmtl_surfin_reap();
     // the previous upload of this image must land before this one overwrites it (normally long done: no wait)
-    nvmtl_asyncup_finish(nvmtl_asyncup_take(img));
+    if (nvmtl_vk_image_upload_barrier(img)) return -1;
     pthread_mutex_lock(&g_asyncup_mutex);
     const int room = g_surfin_n < NVMTL_SURFIN_N;
     pthread_mutex_unlock(&g_asyncup_mutex);
@@ -139,16 +143,17 @@ int nvmtl_surfin_host_async(nvk_queue *q, nvk_image *img, nvk_buffer *host, size
         free(au);
         return -1;
     }
-    if (nvmtl_vk_submit_begin_at(c, &au->infl, "surface copy async")) { free(au); return -1; }
+    const int submitted = nvmtl_asyncup_submit(img, c, au, "surface copy async");
+    if (submitted == -2) return -1; // uncertain completion owns the allocation
+    if (submitted) { free(au); return -1; }
     pthread_mutex_lock(&g_asyncup_mutex);
     if (g_surfin_n >= NVMTL_SURFIN_N) {   // another thread filled the table since the check: this one waits after all
         pthread_mutex_unlock(&g_asyncup_mutex);
-        nvmtl_asyncup_finish((uint64_t)(uintptr_t)au);
-        return 0;
+        int failed = nvmtl_asyncup_finish((uint64_t)(uintptr_t)au);
+        nvmtl_asyncup_store(img, failed ? UINT64_MAX-1 : 0);
+        return failed ? -1 : 0;
     }
-    nvmtl_up_state s = { img->up_token };
-    nvmtl_up_set(&s, (uint64_t)(uintptr_t)au);
-    img->up_token = s.infl;
+    nvmtl_asyncup_store_locked(img, (uint64_t)(uintptr_t)au);
     g_surfin[g_surfin_n].img = img; g_surfin[g_surfin_n].au = au; g_surfin[g_surfin_n].bytes = 0;
     g_surfin_n++;
     pthread_mutex_unlock(&g_asyncup_mutex);

@@ -228,11 +228,28 @@ static void nvmtl_clear_embedded_slot(NVMTLCommandBuffer *cb, uint32_t set, uint
         nvmtl_vk_bind_storage_view(&cb->_c, set, slot, NULL);
     }
 }
+#if NVMTL_WS_TRANSFER
 void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
+{ n27_embedded(cb,set,fn,bufAt,offAt,nil); }
+static void n27_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt, NVMTLRenderCommandEncoder *encoder)
+#else
+void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn, NVMTLBuffer *__strong const *bufAt, const NSUInteger *offAt)
+#endif
 {
     if (!cb || !fn) return;
+    // Only the two immutable, per-function plans are memoized. Switching
+    // away from a constexpr sampler must still restore the caller's slot.
+    if (__atomic_load_n(&fn->_noEmbeddedBindings, __ATOMIC_RELAXED)) {
+        nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);
+        return;
+    }
     NSArray<NSArray *> *statics = nvmtl_static_samplers_on() ? nvmtl_static_samplers(fn) : nil;
     NSArray<NVMTLEmbeddedPlan *> *embedded = nvmtl_embedded_plan(fn);
+    if (statics && embedded && !statics.count && !embedded.count) {
+        __atomic_store_n(&fn->_noEmbeddedBindings, 1, __ATOMIC_RELAXED);
+        nvmtl_vk_parked_samplers_keep(&cb->_c, set, 0);
+        return;
+    }
     // give the app back any sampler slot an earlier shader parked its own sampler in and this one leaves alone
     uint32_t keep = 0;
     for (NSArray *pair in statics) { uint32_t i = [pair[0] unsignedIntValue]; if (i < 32) keep |= 1u << i; }
@@ -266,6 +283,9 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
         BOOL wantSampler = plan->wantSampler;
         const char *what = wantSampler ? "sampler" : "texture";
         uint32_t slot = plan->slot;
+#if NVMTL_WS_TRANSFER
+        if(!wantSampler && set==NVMTL_SET_FRAGMENT)n27_note(encoder,slot,nil,NULL,0);
+#endif
         NSUInteger ownerIndex = plan->ownerIndex;
         NSUInteger fieldOffset = plan->fieldOffset;
 
@@ -319,8 +339,15 @@ void nvmtl_bind_embedded(NVMTLCommandBuffer *cb, uint32_t set, NVMTLFunction *fn
             nvmtl_retain_resource(cb, t);
             nvmtl_surface_in_for_cb(cb, t);
             { NVMTLTexture *sr = t->_parent ? t->_parent : t; if (sr->_surf) embSurf = YES; }
+#if NVMTL_WS_TRANSFER
+            void *actualView=[t nvsampleview];
+            if (nvmtl_vk_bind_texture_view(&cb->_c,set,slot,actualView))
+                nvlog("embedded texture slot %u: bind FAILED",slot);
+            else if(set==NVMTL_SET_FRAGMENT)n27_note(encoder,slot,t,actualView,N27_EMBEDDED);
+#else
             if (nvmtl_vk_bind_texture_view(&cb->_c, set, slot, [t nvsampleview]))
                 nvlog("embedded texture slot %u: bind FAILED", slot);
+#endif
             void *sv = nvmtl_storage_view_for(cb, t, plan->storage);
             if (sv && !t->_stex) embSurf = YES;   // a twin is copied in and out per encoder: never skip this binding
             nvmtl_vk_bind_storage_view(&cb->_c, set, slot, sv);

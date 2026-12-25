@@ -5,6 +5,7 @@
  */
 
 #pragma once
+#include "nvmtl_content_policy.h"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurface.h>
@@ -44,15 +45,25 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
   NVMTLTexture *_viewParent;
   uint32_t _viewType, _viewSlices, _relativeLevel, _relativeSlice;
   uint32_t _baseSlice, _baseLevel;
+  uint64_t _wsToken, _wsBytes; void *_wsMem; BOOL _wsPlaced, _wsRecycled;
+  nvct_stamp _ctStamp;
+  BOOL _ctFresh, _ctStable;
+  NSObject *_ctOwner;
+  NSObject *_surfRecording; // unique import batch, not a reference to the command buffer
   uint32_t _surfSeed, _surfGen; BOOL _surfSynced, _surfOwned;
   nvk_buffer _vramBuf; BOOL _vramOn;
   nvk_buffer _hostBuf; BOOL _hostOn;   // the image lies on the IOSurface's own pages (nvmtl_surface_image_create)
   nvk_buffer _scanVram; BOOL _scanOn;   // WindowServer's display surface drawn in VRAM, written back to _hostBuf at each seal
   nvk_buffer _planeHost; BOOL _planeHostOn; size_t _planeOff, _planeRow;   // a plane (or a single-plane surface) the GPU cannot sample in place: its pages, GPU-copied into _i
   BOOL _scanTiled;   // NVMTL_WS_SCANOUT_TILED: the display surface drawn into a tiled image _i, copied to _hostBuf at each seal
+  BOOL _scanTiledVram; // Metal44R: _scanTiled image verified in WindowServer GDDR6 pool (placed==1)
+  nvk_buffer _scanSrcVram; BOOL _scanSrcVramOn, _scanSrcVramFailed, _scanSrcVramValid; // Metal44R: linear GDDR6 direct scanout buffer
+  uint64_t _scanSrcVramRetryAt; uint8_t _scanSrcVramFails; // Metal44R v2.1: cooldown retry after transient VRAM peak
   BOOL _drawTiled;   // NVMTL_DRAWABLE_TILED: an app's CAMetalLayer drawable drawn into a tiled image _i, copied to _hostBuf when presented
   BOOL _cbPresented;   // a _drawTiled drawable that a command buffer presented (-presentDrawable:) at least once: from then on only the presenting command buffer copies it
   BOOL _stex;
+  BOOL _assemblyTiled, _gpuOut;  // tiled 4K Assembly / unaligned BGRA client surface: in-segment GPU copy-out
+  BOOL _gpuOptOut;  // Snapshot the descriptor. Plain instances default to allowing optimization.
   uint64_t _resid;
   NSUInteger _usage;
   NVMTLBuffer *_backBuf; NSUInteger _backOff, _backBPR;
@@ -67,7 +78,7 @@ static inline void *nvmtl_buf_cpu(NVMTLBuffer *b) { nvmtl_buf_settle(b); return 
 - (BOOL)nvmtlSurfaceOut;
 - (BOOL)nvmtlSurfaceOutDirtied:(BOOL)dirtied;
 @end
-@interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed;
+@interface NVMTLFunction : NSObject <MTLFunction> { @public NSData *_spirv; NSString *_fname; NSString *_stage; NSString *_air; NSDictionary *_fc; NSArray *_embedded; unsigned char _bcHash[32]; BOOL _bcHashed; unsigned char _noEmbeddedBindings;
   NSDictionary *_refl; NSDictionary *_airNames; NSArray *_arguments;
   id _lib; id _fcv; NSString *_specName; BOOL _needsLink; } @end
 NSDictionary *nvmtl_function_reflection(NVMTLFunction *function);
@@ -116,7 +127,7 @@ extern id gNVMTLMainDevice;
   NSData *_raw; id _appleTwin; BOOL _twinTried; NSString *_rawPath; } @end
 @interface NVMTLRenderPipelineState : NSObject <MTLRenderPipelineState> { @public nvk_pipeline _p;
   NSString *_vname, *_fname, *_blend, *_vdesc; MTLRenderPipelineDescriptor *_descriptor; NSMutableDictionary *_samplerVariants;
-  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask; } @end
+  NVMTLFunction *_linkedVert, *_linkedFrag; uint32_t _a8mask, _wsMetal, _wsCompiled; } @end
 @interface NVMTLCommandQueue : NSObject <MTLCommandQueue> {
   @public nvk_queue _q; id _dev; id _completionQueue; dispatch_queue_t _callbackOrderQueue; NSMutableArray *_reservations; dispatch_semaphore_t _capacity; NSUInteger _capacityCount;
   NSMutableSet<id<MTLResidencySet>> *_residencySets;
@@ -124,7 +135,10 @@ extern id gNVMTLMainDevice;
 @interface NVMTLCommandBuffer : NSObject <MTLCommandBuffer> {
   NSError *_cbError;
   NSMutableDictionary *_userDictionary;
-  @public nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
+#if NVMTL_WS_TRANSFER
+  @public NSMutableArray *_readReceipts;
+#endif
+  @public uint64_t _wsNumber; nvk_cmdbuf _c; NVMTLCommandQueue *_queue; BOOL _committed, _commitMarking, _partsRetiring, _uncertainReads; BOOL _capacityHeld; MTLCommandBufferStatus _cbstatus;
   NVMTLTexture *_present;
   NSMutableArray *_presentations;
   NSMutableArray *_handlers;
@@ -132,9 +146,27 @@ extern id gNVMTLMainDevice;
   NSMutableSet *_resources;
   NSMutableSet *_surfDirty;
   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
+  NSMutableData *_ctReads;
+  uint64_t _readyWaitUntil;
+  NSMutableArray *_readyFlow;
+  BOOL _readyBlocked, _readyCut;
+  BOOL _cdDrew, _cdAmbiguous;
+  uint32_t _cdLoadStoreSID, _cdCutSID;
+  uint64_t _ctBatch, _ctCD;
+  uint32_t _scanPendSID;   // Metal43R: display surface ID guarded until async scanout Phase 1 submits
+  BOOL _directSlotActive;  // Metal45R: display slot reserved at seal time for single-submit direct scanout
+  uint32_t _directSlotIdx, _directSlotId, _directSlotFlags, _directSlotSID;
+  uint64_t _directSlotGen, _directSlotMc;
+  NSObject *_surfBatch;
+  NSMutableSet *_surfReadHolds; // one matched IOSurface use per imported BGRA source
   NSMutableSet *_surfGpuIn; // surfaces this buffer already filled from their pages (B-02/B-03: a later B-03 would run ahead of their recorded layout transitions)
+  NSMutableSet *_surfSegGpuIn; // _gpuOut surfaces imported in the current submission segment (cleared on event-boundary restart)
+  BOOL _hasEventWait; // at least one unresolved encodeWaitForEvent: recorded in _parts
   unsigned _nEnc, _nEnd, _nHandlers, _nStatus, _nEnqueue, _nLabel, _nPresent, _nWait;
   unsigned _nEncSealed;
+  unsigned char _largeCompositePasses;
+  BOOL _compositeKickPending;
+  uint64_t _compositeYieldEnd;
   CFTimeInterval _gpuStart, _gpuEnd;
   CFTimeInterval _legacyKernelStart, _legacyKernelEnd;
   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
@@ -210,7 +242,13 @@ extern id gNVMTLMainDevice;
 uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int *instance, uint32_t *instance_count, NSMutableSet *track);
 #define NVMTL_NBUFAT 32   /* buffer argument indices an encoder tracks (Metal has 31) */
 @interface NVMTLRenderCommandEncoder : NSObject <MTLRenderCommandEncoder> {
-  @public NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
+  @public uint32_t _readyBlock, _readyWatch, _readyLarge; BOOL _readyLoad;
+  uint32_t _layerLoad,_layerStore,_layerClear,_layerConstant;
+  BOOL _layerHasConstant;
+  NSMutableDictionary *_readySlots;
+  uint32_t _ctMask; uint8_t _ctIndex[32];
+  uint32_t _wsMask, _wsHits, _wsCached, _wsSeeds[32], _wsDirect, _wsTable; void *_wsViews[32]; uint64_t _wsTokens[32];
+  NVMTLCommandBuffer *_cb; NVMTLTexture *_target; float _clear[4]; BOOL _begun;
   NVMTLTexture *_resolve; BOOL _passFetch;
   int _cull;
   uint32_t _load; BOOL _hasVP, _hasSC; float _vp[6]; uint32_t _sc[4];
@@ -228,8 +266,11 @@ uint32_t nvmtl_geoms_from_descriptor(id desc, nvmtl_geom *out, uint32_t max, int
   NVMTLBuffer *_tfb; NSUInteger _tfbOff, _tfbStride; float _tfScale; BOOL _tfScaleSet;
   NVMTLBuffer *_visBuf;
   uint32_t _visSlot; NSUInteger _visOffset;
-  BOOL _visActive, _visPending;
+  BOOL _visActive, _visPending, _visAccumulate;
   NSMutableArray *_visRecords;
+#if NVMTL_WS_TRANSFER
+  id _n27;
+#endif
   nvk_pass _pass; nvk_rtsig _passSig; BOOL _hasRef, _refused;
 } @end
 @interface NVMTLRenderCommandEncoder ()

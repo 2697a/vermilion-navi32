@@ -82,13 +82,14 @@ static BOOL nvmtl_ws_gpu_present_on(void) {
 }
 // The display surface a WindowServer command buffer wrote, noted at commit (its parts are gone once it has finished).
 static const void *const nvmtl_ws_shown_key = &nvmtl_ws_shown_key;
+static const void *const nvmtl_ws_shown_tex_key = &nvmtl_ws_shown_tex_key;
 // NVMTL_WS_COALESCE_US (E2): a presented surface's generation, bumped by every presented swap commit that writes it.
 // SkyLight often composes a frame in two waited commits (its own, then a Core Animation one); when the second is
 // committed after the first has finished, presenting at the first shows the frame without the second's layers.
 static _Atomic uint64_t nvmtl_ws_gen[64];
 static const void *const nvmtl_ws_gen_key = &nvmtl_ws_gen_key;
 // Whether the commit that noted the display surface was one WindowServer waited on (CDCOPY mode).
-static const void *const nvmtl_ws_waited_key = &nvmtl_ws_waited_key;
+static const void *const nvmtl_ws_cd_key = &nvmtl_ws_cd_key;
 // /Library/GPUBundles/nvmtl/ws-cdcopy-hold (CDCOPY mode), holding a number of microseconds: the present of a display surface
 // written by an UNWAITED CoreDisplay commit waits that long, and is skipped if a later commit to the same surface came in.
 // CoreDisplay often follows its unwaited copy with a waited commit to the same surface 0.2-0.45 ms later, and the unwaited
@@ -153,15 +154,25 @@ static BOOL nvmtl_ws_cdcopy_on(void) {
     return on == 1;
 }
 static void nvmtl_ws_note_display(NVMTLCommandBuffer *cb, BOOL waited) {
-    if (!nvmtl_ws_gpu_present_on() || ![cb->_queue.label hasPrefix:@"com.apple.CoreDisplay"]) return;
+    if (!getprogname() || strcmp(getprogname(),"WindowServer")) return;
+    if(!nvmtl_ws_gpu_present_on())return;
+    // Update intermediate outputs too. This call is inside the commit lock.
+    BOOL cd=[cb->_queue.label hasPrefix:@"com.apple.CoreDisplay"];
+    nvr_apply(cb,cd && !waited);
+    if(!cd)return;
     static nvmtl_ws_set display;
     IOSurfaceRef shown = NULL;
+    NVMTLTexture *shownTex = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
         for (NVMTLTexture *t in part->surfaces) {
             IOSurfaceRef sf = t->_surf ? t->_surf : (t->_parent ? t->_parent->_surf : NULL);
             if (sf && IOSurfaceGetWidth(sf) >= 1920 && IOSurfaceGetHeight(sf) >= 1080 &&
-                (IOSurfaceGetPixelFormat(sf) == 0x42475241u || IOSurfaceGetPixelFormat(sf) == 0x6C313072u)) shown = sf;
+                (IOSurfaceGetPixelFormat(sf) == 0x42475241u || IOSurfaceGetPixelFormat(sf) == 0x6C313072u)) {
+                shown = sf;
+                NVMTLTexture *rt = t->_parent ?: t;
+                if (rt->_scanTiledVram) shownTex = rt;
+            }
         }
     }
     if (!shown) return;
@@ -173,9 +184,44 @@ static void nvmtl_ws_note_display(NVMTLCommandBuffer *cb, BOOL waited) {
         nvlog("ws gpu present: surface %u is a display surface (written by an unwaited CoreDisplay commit)", sid);
     }
     objc_setAssociatedObject(cb, nvmtl_ws_shown_key, (__bridge id)shown, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    const uint64_t g = atomic_fetch_add(&nvmtl_ws_gen[sid & 63], 1) + 1;
-    objc_setAssociatedObject(cb, nvmtl_ws_gen_key, @(g), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(cb, nvmtl_ws_waited_key, waited ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (shownTex && shownTex->_surf && IOSurfaceGetID(shownTex->_surf) == sid)
+        objc_setAssociatedObject(cb, nvmtl_ws_shown_tex_key, shownTex, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    unsigned proof=NVCD_WRITE;
+    if(cb->_readyCut){
+        NVMTLSubmissionPart *part=cb->_parts.count==1?cb->_parts.firstObject:nil;
+        if(!waited || !sid || cb->_cdCutSID!=sid || cb->_cdAmbiguous)proof=NVCD_UNCERTAIN;
+        else if(cb->_nEnc!=1 || cb->_nEnd!=1 || ![part isKindOfClass:[NVMTLSubmissionPart class]] ||
+                part->encoders!=1 || cb->_present || cb->_presentations.count)proof=NVCD_ENCODERS;
+        else if(part->surfaces.count!=1)proof=NVCD_SURFACES;
+        else if(cb->_cdLoadStoreSID!=sid || cb->_surfOverwrites.count)proof=NVCD_STORED;
+        else if(cb->_cdDrew)proof=NVCD_DREW;
+        else if(cb->_readyBlocked || nvr_has_edges(cb) || nvr_missing(sid))proof=NVCD_FLOW;
+        else {
+            // Host alias only. A tiled or private image can publish a copy
+            // during seal or completion, even without an encoded draw.
+            proof=NVCD_BACKING;
+            for(NVMTLTexture *t in part->surfaces){
+                NVMTLTexture *rt=t->_parent ?: t;
+                if(rt->_surf && IOSurfaceGetID(rt->_surf)==sid && rt->_hostOn &&
+                   !rt->_scanOn && !rt->_scanTiled && !rt->_drawTiled && !rt->_vramOn)
+                    proof=NVCD_UNCHANGED;
+            }
+        }
+    }
+    nvcd_frame ticket=nvcd_commit_mode(sid,waited,proof);
+    nx_cell *nx=nx_target(shown,NO);
+    // Geometry is diagnostic only. No inferred gap can hold or release a ticket.
+    if(nx){
+        ticket.canvas=nx->origin;
+        ticket.exposure=nx->flags;
+        ticket.ex=nx->gap.x;ticket.ey=nx->gap.y;ticket.ew=nx->gap.w;ticket.eh=nx->gap.h;
+        nx->flags=0;
+    }
+    if(cb->_readyCut)ticket.reason=NVCD_CUT;
+    else if(cb->_readyBlocked || nvr_missing(sid))ticket.reason=NVCD_UNREADY;
+    else nvcd_candidate(&ticket,(uint32_t)IOSurfaceGetWidth(shown),(uint32_t)IOSurfaceGetHeight(shown));
+    cb->_ctCD=ticket.seq;
+    objc_setAssociatedObject(cb,nvmtl_ws_cd_key,[NSData dataWithBytes:&ticket length:sizeof ticket],OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 // /Library/GPUBundles/nvmtl/ws-gpu-present-async (with ws-gpu-present): WindowServer does not wait for its swap commit
 // any more; the copy and the flip run when the GPU has finished it, on the execution worker (serial with the GPU work
@@ -200,4 +246,127 @@ static void nvmtl_ws_gpu_present(NVMTLCommandBuffer *cb) {
                                    (uint32_t)IOSurfaceGetHeight(shown), (uint32_t)IOSurfaceGetBytesPerRow(shown),
                                    IOSurfaceGetPixelFormat(shown) == 0x6C313072u);
     objc_setAssociatedObject(cb, nvmtl_ws_shown_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// A single owner for startup, recovered and asynchronous display frames.
+// Never present a merely scheduled buffer, or re-read a CB on a delayed queue.
+static void nvmtl_ws_cd_send(IOSurfaceRef sf,NVMTLTexture *tex,nvcd_frame f) {
+    const uint32_t sid = IOSurfaceGetID(sf);
+    const nvk_buffer *directBuf = NULL;
+    const void *directOwner = NULL;
+    if (tex && tex->_scanSrcVramOn && tex->_scanSrcVramValid && tex->_scanTiledVram &&
+        tex->_surf && IOSurfaceGetID(tex->_surf) == sid && nvmtl_vk_scanout_direct_vram_on()) {
+        directBuf = &tex->_scanSrcVram;
+        directOwner = (__bridge const void *)tex;
+    }
+    (void)nvmtl_vk_scanout_tracked_vram(sf,sid,IOSurfaceGetBaseAddress(sf),
+        (uint32_t)IOSurfaceGetWidth(sf),(uint32_t)IOSurfaceGetHeight(sf),
+        (uint32_t)IOSurfaceGetBytesPerRow(sf),IOSurfaceGetPixelFormat(sf)==0x6C313072u,
+        directBuf,directOwner,&f);
+}
+// Metal43R: prevent nvmtlSubmitAhead from overwriting a display surface on g_queue
+// before the prior commit's async scanout Phase 1 submits its copy/scale read.
+static _Atomic uint32_t g_ws_scan_pend[64];
+static void nvmtl_ws_scan_pend_inc(NVMTLCommandBuffer *cb) {
+    if (!cb || cb->_scanPendSID || cb->_directSlotActive || !cb->_ctCD) return;
+    if (!nvmtl_vk_scanout_async_wait_on() || !nvmtl_ws_gpu_present_on()) return;
+    IOSurfaceRef sf = (__bridge IOSurfaceRef)objc_getAssociatedObject(cb, nvmtl_ws_shown_key);
+    if (!sf) return;
+    const uint32_t sid = IOSurfaceGetID(sf);
+    if (!sid) return;
+    cb->_scanPendSID = sid;
+    atomic_fetch_add(&g_ws_scan_pend[sid & 63], 1);
+}
+static void nvmtl_ws_scan_pend_dec(NVMTLCommandBuffer *cb) {
+    if (!cb || !cb->_scanPendSID) return;
+    const uint32_t sid = cb->_scanPendSID;
+    cb->_scanPendSID = 0;
+    uint32_t prev = atomic_fetch_sub(&g_ws_scan_pend[sid & 63], 1);
+    if (prev == 1) nvmtl_ahead_kick();
+}
+static BOOL nvmtl_ws_scan_pend_blocks(NVMTLSubmissionPart *part) {
+    if (!part || !part->surfaces.count) return NO;
+    if (!nvmtl_vk_scanout_async_wait_on() || !nvmtl_ws_gpu_present_on()) return NO;
+    for (NVMTLTexture *t in part->surfaces) {
+        IOSurfaceRef sf = t->_surf ? t->_surf : (t->_parent ? t->_parent->_surf : NULL);
+        if (!sf) continue;
+        const uint32_t sid = IOSurfaceGetID(sf);
+        if (sid && atomic_load(&g_ws_scan_pend[sid & 63]) > 0) return YES;
+    }
+    return NO;
+}
+static void nvmtl_ws_direct_slot_release_cb(NVMTLCommandBuffer *cb) {
+    if (!cb || !cb->_directSlotActive) return;
+    const uint32_t idx = cb->_directSlotIdx;
+    const uint64_t gen = cb->_directSlotGen;
+    cb->_directSlotActive = NO;
+    nvmtl_vk_scanout_direct_release(idx, gen);
+}
+static void nvmtl_ws_cd_complete(NVMTLCommandBuffer *cb,BOOL failed) {
+    const BOOL hasDirect = cb->_directSlotActive;
+    const uint32_t dIdx = cb->_directSlotIdx, dId = cb->_directSlotId, dFlags = cb->_directSlotFlags, dSid = cb->_directSlotSID;
+    const uint64_t dGen = cb->_directSlotGen, dMc = cb->_directSlotMc;
+    cb->_directSlotActive = NO;
+    nvcd_frame f={0};
+    NSData *ticket=objc_getAssociatedObject(cb,nvmtl_ws_cd_key);
+    if(ticket.length!=sizeof f){
+        if(hasDirect)nvmtl_vk_scanout_direct_release(dIdx,dGen);
+        nvmtl_ws_scan_pend_dec(cb);
+        return;
+    }
+    [ticket getBytes:&f length:sizeof f];
+    f.done=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    IOSurfaceRef sf=(__bridge IOSurfaceRef)objc_getAssociatedObject(cb,nvmtl_ws_shown_key);
+    NVMTLTexture *tex=objc_getAssociatedObject(cb,nvmtl_ws_shown_tex_key);
+    objc_setAssociatedObject(cb,nvmtl_ws_cd_key,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(cb,nvmtl_ws_shown_tex_key,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if(failed || !sf || !nvmtl_ws_gpu_present_on()){
+        if(hasDirect)nvmtl_vk_scanout_direct_release(dIdx,dGen);
+        nvcd_finish(&f,failed?NVCD_GPU_ERROR:NVCD_INACTIVE);
+        nvmtl_ws_scan_pend_dec(cb);
+    }else if(f.reason==NVCD_UNREADY || f.reason==NVCD_CUT){
+        if(hasDirect)nvmtl_vk_scanout_direct_release(dIdx,dGen);
+        nvcd_finish(&f,f.reason);
+        nvmtl_ws_scan_pend_dec(cb);
+    }else if(!f.waited && !nvmtl_ws_gpu_async_on()){
+        if(hasDirect)nvmtl_vk_scanout_direct_release(dIdx,dGen);
+        nvcd_finish(&f,NVCD_NO_COPY);
+        nvmtl_ws_scan_pend_dec(cb);
+    }else{
+        // No additional delay by default. Keep the pre-existing optional
+        // operator hold bounded, with explicit ownership through completion.
+        const long hold=f.waited ? 0 : nvmtl_ws_cdcopy_hold_us();
+        static _Atomic unsigned queued;
+        if(hold && atomic_fetch_add(&queued,1)<3){
+            static dispatch_queue_t hq; static dispatch_once_t once;
+            dispatch_once(&once, ^{ hq=dispatch_queue_create("nvmtl.ws.hold",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0)); });
+            CFRetain(sf); IOSurfaceIncrementUseCount(sf); f.held=(unsigned)hold;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,hold*1000),hq,^{
+                nvcd_frame later=f;
+                if(nvmtl_ws_gpu_present_on() && nvmtl_ws_gpu_async_on()){
+                    if(hasDirect && dSid==IOSurfaceGetID(sf))
+                        (void)nvmtl_vk_scanout_direct_present(dIdx,dId,dGen,dMc,dFlags,dSid,&later);
+                    else {
+                        if(hasDirect)nvmtl_vk_scanout_direct_release(dIdx,dGen);
+                        nvmtl_ws_cd_send(sf,tex,later);
+                    }
+                }else{
+                    if(hasDirect)nvmtl_vk_scanout_direct_release(dIdx,dGen);
+                    nvcd_finish(&later,NVCD_INACTIVE);
+                }
+                nvmtl_ws_scan_pend_dec(cb);
+                IOSurfaceDecrementUseCount(sf); CFRelease(sf); atomic_fetch_sub(&queued,1);
+            });
+        }else{
+            if(hold)atomic_fetch_sub(&queued,1);
+            if(hasDirect && dSid==IOSurfaceGetID(sf))
+                (void)nvmtl_vk_scanout_direct_present(dIdx,dId,dGen,dMc,dFlags,dSid,&f);
+            else {
+                if(hasDirect)nvmtl_vk_scanout_direct_release(dIdx,dGen);
+                nvmtl_ws_cd_send(sf,tex,f);
+            }
+            nvmtl_ws_scan_pend_dec(cb);
+        }
+    }
+    objc_setAssociatedObject(cb,nvmtl_ws_shown_key,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }

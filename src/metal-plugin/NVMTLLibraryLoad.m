@@ -2942,6 +2942,7 @@ static NSString *nvmtl_mesh_text(uint8_t *p, size_t n) {
 }
 @end
 
+static int nvmtl_mesh_dispatch_checked(nvk_cmdbuf * _Nonnull, nvk_pipeline * _Nonnull, nvk_buffer * _Nonnull, size_t, const uint32_t * _Nonnull);
 @implementation NVMTLRenderCommandEncoder (B42Mesh)
 static NSMutableDictionary *nvmtl_mesh_table(NVMTLRenderCommandEncoder *e, BOOL object) {
     NVMTLMeshBinds *mb = objc_getAssociatedObject(e, &kNVMTLMeshBinds);
@@ -2995,26 +2996,39 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i {
     static int told; if (told++ < 4) nvlog("mesh: setObjectThreadgroupMemoryLength:%lu atIndex:%lu is NOT carried - an object reading that threadgroup memory reads its static size", (unsigned long)l, (unsigned long)i);
 }
+- (void)nvmtlMeshAbort:(NSString * _Nonnull)reason passEnded:(BOOL)ended {
+    // Leave an open pass to endEncoding. A failed staging operation after
+    // end_render must neither resume nor close the original pass again.
+    if (ended) _begun = NO;
+    _refused = YES;
+    [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+        code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:reason}]];
+}
 - (NVMTLBuffer *)nvmtlMeshScratch:(uint64_t)bytes header:(const uint32_t *)h {
     NVMTLBuffer *sb = (NVMTLBuffer *)[(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModePrivate];
-    if (!sb) { nvlog("mesh: %llu B scratch buffer allocation FAILED - NOT drawn", bytes); return nil; }
+    if (!sb) { [self nvmtlMeshAbort:@"Mesh scratch allocation failed" passEnded:NO]; return nil; }
     NVMTLBuffer *hb = [NVMTLBuffer new];
-    if (nvmtl_vk_buffer_create(32, 1, &hb->_b) || !hb->_b.map) { nvlog("mesh: header staging buffer FAILED - NOT drawn"); return nil; }
+    if (!hb || nvmtl_vk_buffer_create(32, 1, &hb->_b) || !hb->_b.map) { [self nvmtlMeshAbort:@"Mesh header staging failed" passEnded:NO]; return nil; }
     memcpy(hb->_b.map, h, 32);
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     if (!_cb->_scratch) _cb->_scratch = [NSMutableArray new];
     [_cb->_resources addObject:sb]; [_cb->_scratch addObject:hb];
     nvmtl_vk_cmd_end_render(&_cb->_c);
     nvmtl_vk_cmd_barrier(&_cb->_c);
-    if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &sb->_b, 0, (size_t)bytes, 0)) nvlog("mesh: scratch clear FAILED - counts may be stale");
+    if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &sb->_b, 0, (size_t)bytes, 0)) {
+        [self nvmtlMeshAbort:@"Mesh scratch clear failed" passEnded:YES]; return nil;
+    }
     nvmtl_vk_cmd_barrier(&_cb->_c);
-    if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &hb->_b, 0, &sb->_b, 0, 32)) nvlog("mesh: header copy FAILED - the draw reads zero args");
+    if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &hb->_b, 0, &sb->_b, 0, 32)) {
+        [self nvmtlMeshAbort:@"Mesh header copy failed" passEnded:YES]; return nil;
+    }
     nvmtl_vk_cmd_barrier(&_cb->_c);
     return sb;
 }
 - (BOOL)nvmtlMeshResume {
     if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL]) {
-        _begun = NO; nvlog("mesh: render pass could not RESUME after the mesh stage - the rest of this encoder is not drawn"); return NO; }
+        [self nvmtlMeshAbort:@"Mesh render pass resume failed" passEnded:YES]; return NO;
+    }
     nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
     if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
     if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
@@ -3045,7 +3059,9 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_k->_function, _vbufAt, _vbufOff);
     uint32_t ml[3] = { (uint32_t)mt.width, (uint32_t)mt.height, (uint32_t)mt.depth };
-    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &mi->_k->_p, &sb->_b, 0, ml);
+    if (nvmtl_mesh_dispatch_checked(&_cb->_c, &mi->_k->_p, &sb->_b, 0, ml)) {
+        [self nvmtlMeshAbort:@"Mesh indirect dispatch encoding failed" passEnded:YES]; return;
+    }
     nvmtl_vk_cmd_barrier(&_cb->_c);
     if (![self nvmtlMeshResume]) return;
     MTLPrimitiveType pt = mi->_lay[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_lay[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
@@ -3055,6 +3071,17 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
 }
 - (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
     if (!_begun || !_ps) { nvlog("mesh: draw with no pipeline set"); return; }
+#if NVMTL_WS_TRANSFER
+    n28_exclude(self);
+#endif
+    // Containment only. Do not split a live visibility query across a
+    // compute dispatch. Also refuse indirect mesh in a visibility pass.
+    if (_visActive || _visPending) {
+        [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+            code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
+            @"Mesh draw with visibility results is not supported on this path"}]];
+        return;
+    }
     NVMTLMeshInfo *mi = objc_getAssociatedObject(_ps, &kNVMTLMeshInfo);
     if (!mi) { nvlog("mesh: drawMeshThreadgroups with a pipeline that has no mesh stage (%s) - NOT drawn", _ps->_fname.UTF8String); return; }
     if (mi->_o) { [self nvmtlMeshObjectDraw:g object:ot mesh:mt info:mi]; return; }
@@ -3062,12 +3089,14 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
     if (!T || !mt.width || !mt.height || !mt.depth) return;
     if (bytes > 0x7fffffffull || verts > 0xffffffffull) { nvlog("mesh: %llu threadgroups x %u B does not fit - NOT drawn", T, mi->_lay[6]); return; }
     NVMTLBuffer *sb = (NVMTLBuffer *)[(id<MTLDevice>)gNVMTLMainDevice newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModePrivate];
-    if (!sb) { nvlog("mesh: %llu B scratch buffer allocation FAILED - NOT drawn", bytes); return; }
+    if (!sb) { [self nvmtlMeshAbort:@"Mesh scratch allocation failed" passEnded:NO]; return; }
     if (!_cb->_resources) _cb->_resources = [NVMTLResSet new];
     [_cb->_resources addObject:sb]; [_cb->_resources addObject:mi->_k]; [_cb->_resources addObject:_ps];
     nvmtl_vk_cmd_end_render(&_cb->_c);
     nvmtl_vk_cmd_barrier(&_cb->_c);
-    if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &sb->_b, 0, (size_t)bytes, 0)) nvlog("mesh: scratch clear FAILED - counts may be stale");
+    if (nvmtl_vk_cmd_fill_buffer(&_cb->_c, &sb->_b, 0, (size_t)bytes, 0)) {
+        [self nvmtlMeshAbort:@"Mesh scratch clear failed" passEnded:YES]; return;
+    }
     nvmtl_vk_cmd_barrier(&_cb->_c);
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_k->_function, _vbufAt, _vbufOff);
@@ -3094,28 +3123,49 @@ NVMTL_MESH_BINDERS(Object, YES, NO)
 - (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)b indirectBufferOffset:(NSUInteger)off
     threadsPerObjectThreadgroup:(MTLSize)ot threadsPerMeshThreadgroup:(MTLSize)mt {
     if (!_begun || !_ps) { nvlog("mesh: indirect draw with no pipeline set"); return; }
+#if NVMTL_WS_TRANSFER
+    n28_exclude(self);
+#endif
+    // Containment only. Do not split a live visibility query across a
+    // compute dispatch. Also refuse indirect mesh in a visibility pass.
+    if (_visBuf || _visActive || _visPending) {
+        [_cb nvmtlRecordEncodingError:[NSError errorWithDomain:MTLCommandBufferErrorDomain
+            code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:
+            @"Mesh draw with visibility results is not supported on this path"}]];
+        return;
+    }
     NVMTLMeshInfo *mi = objc_getAssociatedObject(_ps, &kNVMTLMeshInfo);
     if (!mi) { nvlog("mesh: drawMeshThreadgroupsWithIndirectBuffer: with a pipeline that has no mesh stage (%s) - NOT drawn", _ps->_fname.UTF8String); return; }
     static int told42c;
     if (mi->_o) { if (told42c++ < 4) nvlog("mesh: \"%s\" object stage + INDIRECT draw is batch 42c - NOT drawn", mi->_name.UTF8String); return; }
     if (!mi->_psi) { if (told42c++ < 4) nvlog("mesh: \"%s\" has no indirect variant (%s) - NOT drawn", mi->_name.UTF8String, mi->_indWhy.UTF8String ?: "?"); return; }
     NVMTLBuffer *ab = (NVMTLBuffer *)b;
-    if (!ab || off + 12 > ab->_b.size) { nvlog("mesh: indirect buffer %p offset %lu does not hold 12 bytes - NOT drawn", (__bridge void *)b, (unsigned long)off); return; }
+    if (!ab || !ab->_b.buf || (off & 3) || off > ab->_b.size || ab->_b.size - off < 12) {
+        [self nvmtlMeshAbort:@"Invalid mesh indirect grid buffer or offset" passEnded:NO]; return;
+    }
     if (!mt.width || !mt.height || !mt.depth) return;
     uint32_t tr = mi->_layi[7], block = mi->_layi[6];
-    uint64_t bytes = tr + 16 + (uint64_t)mi->_capi * block;
+    const uint64_t bytes = (uint64_t)tr + 16 + (uint64_t)mi->_capi * block;
+    if (tr < 32 || (tr & 3) || !block || (block & 3) || !mi->_capi || bytes > 0x7fffffffull ||
+        mt.width > UINT32_MAX || mt.height > UINT32_MAX || mt.depth > UINT32_MAX) {
+        [self nvmtlMeshAbort:@"Invalid mesh indirect scratch layout or threadgroup" passEnded:NO]; return;
+    }
     uint32_t h[8] = { 0, 1, 1, 0,   0, 1, 0, 0 };
     nvmtl_buffer_sync_in(ab);
     nvmtl_retain_resource(_cb, ab);
     NVMTLBuffer *sb = [self nvmtlMeshScratch:bytes header:h];
     if (!sb) return;
-    if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &ab->_b, off, &sb->_b, tr, 12)) nvlog("mesh: indirect grid copy FAILED - the kernel reads a zero grid");
+    if (nvmtl_vk_cmd_copy_buffer(&_cb->_c, &ab->_b, off, &sb->_b, tr, 12)) {
+        [self nvmtlMeshAbort:@"Mesh grid copy failed" passEnded:YES]; return;
+    }
     nvmtl_vk_cmd_barrier(&_cb->_c);
     [_cb->_resources addObject:mi->_ki]; [_cb->_resources addObject:mi->_psi];
     nvmtl_vk_bind_buffer(&_cb->_c, NVMTL_SET_VERTEX, 30, &sb->_b, 0);
     nvmtl_bind_embedded(_cb, NVMTL_SET_VERTEX, mi->_ki->_function, _vbufAt, _vbufOff);
     uint32_t ml[3] = { (uint32_t)mt.width, (uint32_t)mt.height, (uint32_t)mt.depth };
-    nvmtl_vk_cmd_dispatch_indirect_tg(&_cb->_c, &mi->_ki->_p, &ab->_b, off, ml);
+    if (nvmtl_mesh_dispatch_checked(&_cb->_c, &mi->_ki->_p, &ab->_b, off, ml)) {
+        [self nvmtlMeshAbort:@"Mesh indirect dispatch encoding failed" passEnded:YES]; return;
+    }
     nvmtl_vk_cmd_barrier(&_cb->_c);
     if (![self nvmtlMeshResume]) return;
     MTLPrimitiveType pt = mi->_layi[2] == 3 ? MTLPrimitiveTypeTriangle : mi->_layi[2] == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypePoint;
