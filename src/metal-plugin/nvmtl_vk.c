@@ -2104,6 +2104,287 @@ int nvmtl_vk_image_create_ws(uint32_t w, uint32_t h, uint32_t vkfmt, int storage
     return nvmtl_vk_image_create_typed(w, h, vkfmt, 4, 0, 1, storage, 2, 1, out);
 }
 static _Atomic uint64_t g_ws_rt_vram_bytes;
+static _Atomic uint64_t g_ws_surf_vram_bytes;
+#define NVMTL_WS_IMGPOOL_N 96
+#define NVMTL_WS_IMGPOOL_BYTES (128ull << 20)
+enum {
+    WS_IMGPOOL_EMPTY    = 0,
+    WS_IMGPOOL_CLEANING = 1,
+    WS_IMGPOOL_READY    = 2,
+    WS_IMGPOOL_EVICT    = 3
+};
+typedef struct {
+    nvk_image img;
+    uint64_t seq;
+    uint8_t state;
+} nvmtl_ws_imgslot;
+static void nvmtl_bl_forget(const void *view);
+static int nvmtl_ws_imgpool_scrub_one(nvk_image *im);
+static int nvmtl_ws_imgpool_on(void);
+static pthread_mutex_t g_ws_imgpool_lock = PTHREAD_MUTEX_INITIALIZER;
+static nvmtl_ws_imgslot g_ws_imgpool[NVMTL_WS_IMGPOOL_N];
+static unsigned g_ws_imgpool_n;
+static uint64_t g_ws_imgpool_bytes, g_ws_imgpool_seq;
+static uint64_t g_ws_imgpool_hit, g_ws_imgpool_miss, g_ws_imgpool_evict;
+static uint64_t g_ws_imgpool_scrub_ok, g_ws_imgpool_scrub_fail;
+
+static dispatch_queue_t nvmtl_ws_imgpool_scrub_q(void)
+{
+    static dispatch_once_t once;
+    static dispatch_queue_t q;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("nvmtl.ws.imgpool.scrub",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return q;
+}
+
+static void nvmtl_ws_imgpool_free_one(nvk_image *e)
+{
+    if (!e || !e->img) return;
+    if (e->view) pvkDestroyImageView(g_dev, (VkImageView)e->view, NULL);
+    pvkDestroyImage(g_dev, (VkImage)e->img, NULL);
+    if (!e->placed && e->mem) {
+        pvkFreeMemory(g_dev, (VkDeviceMemory)e->mem, NULL);
+        g_alloc_bytes -= e->alloc;
+        g_vram_bytes -= e->alloc;
+        g_img_align -= (e->alloc + 65535ull) & ~65535ull;
+    }
+    if (e->ws_rt && e->alloc) {
+        _Atomic uint64_t *acct = (e->ws_rt == 2u) ? &g_ws_surf_vram_bytes : &g_ws_rt_vram_bytes;
+        uint64_t cur = atomic_load_explicit(acct, memory_order_relaxed);
+        while (cur >= e->alloc &&
+               !atomic_compare_exchange_weak_explicit(acct, &cur, cur - e->alloc,
+                                                      memory_order_acq_rel, memory_order_relaxed)) {}
+    }
+    memset(e, 0, sizeof *e);
+}
+
+static uint64_t nvmtl_ws_imgpool_evict(uint32_t prefer_ws_rt, uint64_t need_bytes)
+{
+    nvk_image ev[NVMTL_WS_IMGPOOL_N];
+    unsigned nev = 0;
+    uint64_t freed = 0;
+    pthread_mutex_lock(&g_ws_imgpool_lock);
+    while (need_bytes == 0 || freed < need_bytes) {
+        int pick = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (unsigned i = 0; i < NVMTL_WS_IMGPOOL_N; i++) {
+            if (g_ws_imgpool[i].state != WS_IMGPOOL_READY) continue;
+            if (prefer_ws_rt != 0 && g_ws_imgpool[i].img.ws_rt != prefer_ws_rt) continue;
+            if (g_ws_imgpool[i].seq < best_seq) {
+                best_seq = g_ws_imgpool[i].seq;
+                pick = (int)i;
+            }
+        }
+        if (pick < 0) break;
+        ev[nev++] = g_ws_imgpool[pick].img;
+        freed += g_ws_imgpool[pick].img.alloc;
+        g_ws_imgpool_bytes -= g_ws_imgpool[pick].img.alloc;
+        g_ws_imgpool_evict++;
+        g_ws_imgpool_n--;
+        memset(&g_ws_imgpool[pick], 0, sizeof g_ws_imgpool[pick]);
+    }
+    if (need_bytes == 0) {
+        for (unsigned i = 0; i < NVMTL_WS_IMGPOOL_N; i++) {
+            if (g_ws_imgpool[i].state != WS_IMGPOOL_CLEANING) continue;
+            if (prefer_ws_rt != 0 && g_ws_imgpool[i].img.ws_rt != prefer_ws_rt) continue;
+            g_ws_imgpool[i].state = WS_IMGPOOL_EVICT;
+        }
+    }
+    pthread_mutex_unlock(&g_ws_imgpool_lock);
+    for (unsigned k = 0; k < nev; k++) nvmtl_ws_imgpool_free_one(&ev[k]);
+    return freed;
+}
+
+static void nvmtl_ws_imgpool_scrub_slot(unsigned idx, uint64_t expected_seq)
+{
+    nvk_image work = {0}, discard = {0};
+    int do_free = 0;
+    pthread_mutex_lock(&g_ws_imgpool_lock);
+    if (idx >= NVMTL_WS_IMGPOOL_N || g_ws_imgpool[idx].seq != expected_seq) {
+        pthread_mutex_unlock(&g_ws_imgpool_lock);
+        return;
+    }
+    if (g_ws_imgpool[idx].state == WS_IMGPOOL_EVICT) {
+        discard = g_ws_imgpool[idx].img;
+        g_ws_imgpool_bytes -= discard.alloc;
+        g_ws_imgpool_n--;
+        g_ws_imgpool_evict++;
+        memset(&g_ws_imgpool[idx], 0, sizeof g_ws_imgpool[idx]);
+        pthread_mutex_unlock(&g_ws_imgpool_lock);
+        nvmtl_ws_imgpool_free_one(&discard);
+        return;
+    }
+    if (g_ws_imgpool[idx].state != WS_IMGPOOL_CLEANING) {
+        pthread_mutex_unlock(&g_ws_imgpool_lock);
+        return;
+    }
+    work = g_ws_imgpool[idx].img;
+    pthread_mutex_unlock(&g_ws_imgpool_lock);
+
+    const int rc = (g_state == 1 && nvmtl_ws_imgpool_on()) ? nvmtl_ws_imgpool_scrub_one(&work) : -1;
+
+    pthread_mutex_lock(&g_ws_imgpool_lock);
+    if (g_ws_imgpool[idx].seq == expected_seq && g_ws_imgpool[idx].state == WS_IMGPOOL_CLEANING && rc == 0) {
+        g_ws_imgpool[idx].img.layout = work.layout;
+        g_ws_imgpool[idx].state = WS_IMGPOOL_READY;
+        g_ws_imgpool_scrub_ok++;
+    } else if (g_ws_imgpool[idx].seq == expected_seq &&
+               (g_ws_imgpool[idx].state == WS_IMGPOOL_CLEANING || g_ws_imgpool[idx].state == WS_IMGPOOL_EVICT)) {
+        discard = g_ws_imgpool[idx].img;
+        g_ws_imgpool_bytes -= discard.alloc;
+        g_ws_imgpool_n--;
+        if (rc != 0) g_ws_imgpool_scrub_fail++;
+        else g_ws_imgpool_evict++;
+        memset(&g_ws_imgpool[idx], 0, sizeof g_ws_imgpool[idx]);
+        do_free = 1;
+    }
+    pthread_mutex_unlock(&g_ws_imgpool_lock);
+    if (do_free) nvmtl_ws_imgpool_free_one(&discard);
+}
+
+static int nvmtl_ws_imgpool_on(void)
+{
+    static int env = -1;
+    if (env < 0) {
+        const char *me = getprogname();
+        const char *e = getenv("NVMTL_WS_VRAM_POOL");
+        env = (me && !strcmp(me, "WindowServer") && !(e && e[0] == '0')) ? 1 : 0;
+        syslog(LOG_NOTICE, "NVMTL: WS VRAM pool: dedicated image recycle %s (NVMTL_WS_VRAM_POOL=%s)",
+               env ? "ON (96 entries / 128 MiB, async scrub)" : "OFF", e ? e : "unset");
+    }
+    if (env != 1 || !nvmtl_imgmem_on()) return 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        const int cur_off = access("/Library/GPUBundles/nvmtl/ws-vram-pool-off", F_OK) == 0 ? 1 : 0;
+        const int prev_off = atomic_exchange_explicit(&off, cur_off, memory_order_acq_rel);
+        if (cur_off && !prev_off) {
+            (void)nvmtl_ws_imgpool_evict(0, 0);
+            nvlog("WS VRAM pool: live disabled via ws-vram-pool-off (drained)");
+        }
+    }
+    return !atomic_load_explicit(&off, memory_order_relaxed);
+}
+
+static int nvmtl_ws_imgpool_take(uint32_t ws_rt, uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8,
+                                 uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+{
+    if (!nvmtl_ws_imgpool_on()) return 0;
+    if (mtl_type != 2u || (mips && mips != 1u) || layers != 1u) return 0;
+    const uint32_t nbpp = bpp ? bpp : 4;
+    const uint32_t nmips = mips ? mips : 1;
+    const uint32_t nst = (storage && !a8 && nvmtl_vk_format_is_storage(vkfmt)) ? 1u : 0u;
+    int best = -1;
+    uint64_t best_seq = 0;
+    uint64_t hits = 0, misses = 0, evicts = 0, scrub_ok = 0, scrub_fail = 0, bytes = 0;
+    unsigned count = 0;
+    pthread_mutex_lock(&g_ws_imgpool_lock);
+    for (unsigned idx = 0; idx < NVMTL_WS_IMGPOOL_N; idx++) {
+        const nvmtl_ws_imgslot *s = &g_ws_imgpool[idx];
+        if (s->state != WS_IMGPOOL_READY) continue;
+        const nvk_image *e = &s->img;
+        if (e->ws_rt == ws_rt && e->w == w && e->h == h && e->fmt == vkfmt && e->bpp == nbpp &&
+            e->ws_a8 == (uint32_t)a8 && e->mips == nmips && e->storage == nst &&
+            e->mtl_type == mtl_type && e->layers == layers && e->bw <= 1 && e->bh <= 1) {
+            if (s->seq > best_seq) {
+                best_seq = s->seq;
+                best = (int)idx;
+            }
+        }
+    }
+    if (best >= 0) {
+        *out = g_ws_imgpool[best].img;
+        /* Preserve scrubbed layout (VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL); never reset to UNDEFINED. */
+        out->up_token = 0;
+        g_ws_imgpool_bytes -= out->alloc;
+        g_ws_imgpool_n--;
+        memset(&g_ws_imgpool[best], 0, sizeof g_ws_imgpool[best]);
+        hits = ++g_ws_imgpool_hit;
+        misses = g_ws_imgpool_miss;
+        evicts = g_ws_imgpool_evict;
+        scrub_ok = g_ws_imgpool_scrub_ok;
+        scrub_fail = g_ws_imgpool_scrub_fail;
+        bytes = g_ws_imgpool_bytes;
+        count = g_ws_imgpool_n;
+    } else {
+        g_ws_imgpool_miss++;
+    }
+    pthread_mutex_unlock(&g_ws_imgpool_lock);
+    if (best >= 0) {
+        g_img_made++;
+        if (hits <= 4 || (hits & (hits - 1)) == 0 || (hits % 2048) == 0)
+            syslog(LOG_NOTICE, "NVMTL: WS VRAM pool: hit=%llu miss=%llu evict=%llu scrub_ok=%llu scrub_fail=%llu parked=%u (%.1f MiB)",
+                   (unsigned long long)hits, (unsigned long long)misses, (unsigned long long)evicts,
+                   (unsigned long long)scrub_ok, (unsigned long long)scrub_fail,
+                   count, bytes / (1024.0 * 1024.0));
+        nvmtl_vk_image_census();
+        return 1;
+    }
+    return 0;
+}
+
+static int nvmtl_ws_imgpool_put(nvk_image *i)
+{
+    if (!nvmtl_ws_imgpool_on() || (i->ws_rt != 1u && i->ws_rt != 2u) ||
+        i->placed || i->sysmem || i->vpair || i->samples > 1 ||
+        i->bw > 1 || i->bh > 1 || i->mtl_type != 2u || i->mips != 1u || i->layers != 1u ||
+        nvmtl_barrier_aspect(i) != VK_IMAGE_ASPECT_COLOR_BIT ||
+        !i->img || !i->mem || !i->view ||
+        i->alloc == 0 || i->alloc > (64ull << 20))
+        return 0;
+    nvmtl_bl_forget(i->view);
+    nvk_image ev[NVMTL_WS_IMGPOOL_N];
+    unsigned nev = 0;
+    int pick = -1;
+    uint64_t slot_seq = 0;
+    nvk_image item = *i;
+    item.up_token = 0;
+    pthread_mutex_lock(&g_ws_imgpool_lock);
+    while (g_ws_imgpool_n >= NVMTL_WS_IMGPOOL_N || g_ws_imgpool_bytes + item.alloc > NVMTL_WS_IMGPOOL_BYTES) {
+        int ev_idx = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (unsigned k = 0; k < NVMTL_WS_IMGPOOL_N; k++) {
+            if (g_ws_imgpool[k].state == WS_IMGPOOL_READY && g_ws_imgpool[k].seq < best_seq) {
+                best_seq = g_ws_imgpool[k].seq;
+                ev_idx = (int)k;
+            }
+        }
+        if (ev_idx < 0) break;
+        ev[nev++] = g_ws_imgpool[ev_idx].img;
+        g_ws_imgpool_bytes -= g_ws_imgpool[ev_idx].img.alloc;
+        g_ws_imgpool_evict++;
+        g_ws_imgpool_n--;
+        memset(&g_ws_imgpool[ev_idx], 0, sizeof g_ws_imgpool[ev_idx]);
+    }
+    for (unsigned k = 0; k < NVMTL_WS_IMGPOOL_N; k++) {
+        if (g_ws_imgpool[k].state == WS_IMGPOOL_EMPTY) { pick = (int)k; break; }
+    }
+    if (pick >= 0 && g_ws_imgpool_bytes + item.alloc <= NVMTL_WS_IMGPOOL_BYTES) {
+        slot_seq = ++g_ws_imgpool_seq;
+        g_ws_imgpool[pick].img = item;
+        g_ws_imgpool[pick].seq = slot_seq;
+        g_ws_imgpool[pick].state = WS_IMGPOOL_CLEANING;
+        g_ws_imgpool_n++;
+        g_ws_imgpool_bytes += item.alloc;
+    } else {
+        pick = -1;
+    }
+    pthread_mutex_unlock(&g_ws_imgpool_lock);
+    for (unsigned k = 0; k < nev; k++) nvmtl_ws_imgpool_free_one(&ev[k]);
+    if (pick < 0) return 0;
+    g_img_gone++;
+    memset(i, 0, sizeof *i);
+    const unsigned pidx = (unsigned)pick;
+    dispatch_async(nvmtl_ws_imgpool_scrub_q(), ^{
+        nvmtl_ws_imgpool_scrub_slot(pidx, slot_seq);
+    });
+    return 1;
+}
+
 static uint64_t nvmtl_ws_rt_vram_cap(void)
 {
     static _Atomic uint64_t cap;
@@ -2124,37 +2405,55 @@ int nvmtl_vk_image_create_ws_rt(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t
 {
     if (placed) *placed = 0;
     if (!out) return -1;
+    if (placed && w && h && mtl_type == 2 && layers == 1 &&
+        nvmtl_ws_imgpool_take(1u, w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, out)) {
+        *placed = 1;
+        return 0;
+    }
     nvmtl_ws_alloc api;
     const uint64_t cap = nvmtl_ws_rt_vram_cap();
     const uint64_t est = (uint64_t)w * (uint64_t)h * (uint64_t)(bpp ? bpp : 4);
-    if (placed && w && h && mtl_type == 2 && layers == 1 && est && est <= (64ull << 20) &&
-        atomic_load_explicit(&g_ws_rt_vram_bytes, memory_order_relaxed) + est <= cap &&
-        nvmtl_ws_alloc_api(&api)) {
-        nvk_image pending = {0};
-        if (!nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending, &api)) {
-            uint64_t cur = atomic_load_explicit(&g_ws_rt_vram_bytes, memory_order_relaxed);
-            int reserved = 0;
-            while (pending.alloc && cur <= cap && pending.alloc <= cap - cur) {
-                if (atomic_compare_exchange_weak_explicit(&g_ws_rt_vram_bytes, &cur, cur + pending.alloc,
-                                                          memory_order_acq_rel, memory_order_relaxed)) {
-                    reserved = 1;
+    if (placed && w && h && mtl_type == 2 && layers == 1 && est && est <= (64ull << 20) && nvmtl_ws_alloc_api(&api)) {
+        uint64_t cur0 = atomic_load_explicit(&g_ws_rt_vram_bytes, memory_order_relaxed);
+        if (cur0 + est > cap)
+            (void)nvmtl_ws_imgpool_evict(1u, (cur0 + est) - cap);
+        if (atomic_load_explicit(&g_ws_rt_vram_bytes, memory_order_relaxed) + est <= cap) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                nvk_image pending = {0};
+                if (!nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending, &api)) {
+                    uint64_t cur = atomic_load_explicit(&g_ws_rt_vram_bytes, memory_order_relaxed);
+                    if (pending.alloc && cur + pending.alloc > cap) {
+                        (void)nvmtl_ws_imgpool_evict(1u, (cur + pending.alloc) - cap);
+                        cur = atomic_load_explicit(&g_ws_rt_vram_bytes, memory_order_relaxed);
+                    }
+                    int reserved = 0;
+                    while (pending.alloc && cur <= cap && pending.alloc <= cap - cur) {
+                        if (atomic_compare_exchange_weak_explicit(&g_ws_rt_vram_bytes, &cur, cur + pending.alloc,
+                                                                  memory_order_acq_rel, memory_order_relaxed)) {
+                            reserved = 1;
+                            break;
+                        }
+                    }
+                    if (reserved) {
+                        pending.ws_rt = 1;
+                        pending.ws_a8 = (uint32_t)a8;
+                        nvmtl_vk_budget_charge(pending.alloc);
+                        nvmtl_commit_image(&pending);
+                        *out = pending;
+                        *placed = 1;
+                        return 0;
+                    }
+                    nvmtl_failed_image(&pending);
                     break;
                 }
-            }
-            if (reserved) {
-                pending.ws_rt = 1;
-                nvmtl_vk_budget_charge(pending.alloc);
-                nvmtl_commit_image(&pending);
-                *out = pending;
-                *placed = 1;
-                return 0;
+                nvmtl_failed_image(&pending);
+                if (attempt == 0 && nvmtl_ws_imgpool_evict(0u, est) > 0) continue;
+                break;
             }
         }
-        nvmtl_failed_image(&pending);
     }
     return nvmtl_vk_image_create_typed(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, out);
 }
-static _Atomic uint64_t g_ws_surf_vram_bytes;
 static uint64_t nvmtl_ws_surf_vram_cap(void)
 {
     static _Atomic uint64_t cap;
@@ -2175,33 +2474,52 @@ int nvmtl_vk_image_create_ws_surf(uint32_t w, uint32_t h, uint32_t vkfmt, uint32
 {
     if (placed) *placed = 0;
     if (!out) return -1;
+    if (placed && w && h && mtl_type == 2 && layers == 1 &&
+        nvmtl_ws_imgpool_take(2u, w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, out)) {
+        *placed = 1;
+        return 0;
+    }
     nvmtl_ws_alloc api;
     const uint64_t cap = nvmtl_ws_surf_vram_cap();
     const uint64_t est = (uint64_t)w * (uint64_t)h * (uint64_t)(bpp ? bpp : 4);
-    if (placed && w && h && mtl_type == 2 && layers == 1 && est && est <= (64ull << 20) &&
-        atomic_load_explicit(&g_ws_surf_vram_bytes, memory_order_relaxed) + est <= cap &&
-        nvmtl_ws_alloc_api(&api)) {
-        nvk_image pending = {0};
-        if (!nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending, &api)) {
-            uint64_t cur = atomic_load_explicit(&g_ws_surf_vram_bytes, memory_order_relaxed);
-            int reserved = 0;
-            while (pending.alloc && cur <= cap && pending.alloc <= cap - cur) {
-                if (atomic_compare_exchange_weak_explicit(&g_ws_surf_vram_bytes, &cur, cur + pending.alloc,
-                                                          memory_order_acq_rel, memory_order_relaxed)) {
-                    reserved = 1;
+    if (placed && w && h && mtl_type == 2 && layers == 1 && est && est <= (64ull << 20) && nvmtl_ws_alloc_api(&api)) {
+        uint64_t cur0 = atomic_load_explicit(&g_ws_surf_vram_bytes, memory_order_relaxed);
+        if (cur0 + est > cap)
+            (void)nvmtl_ws_imgpool_evict(2u, (cur0 + est) - cap);
+        if (atomic_load_explicit(&g_ws_surf_vram_bytes, memory_order_relaxed) + est <= cap) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                nvk_image pending = {0};
+                if (!nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending, &api)) {
+                    uint64_t cur = atomic_load_explicit(&g_ws_surf_vram_bytes, memory_order_relaxed);
+                    if (pending.alloc && cur + pending.alloc > cap) {
+                        (void)nvmtl_ws_imgpool_evict(2u, (cur + pending.alloc) - cap);
+                        cur = atomic_load_explicit(&g_ws_surf_vram_bytes, memory_order_relaxed);
+                    }
+                    int reserved = 0;
+                    while (pending.alloc && cur <= cap && pending.alloc <= cap - cur) {
+                        if (atomic_compare_exchange_weak_explicit(&g_ws_surf_vram_bytes, &cur, cur + pending.alloc,
+                                                                  memory_order_acq_rel, memory_order_relaxed)) {
+                            reserved = 1;
+                            break;
+                        }
+                    }
+                    if (reserved) {
+                        pending.ws_rt = 2;
+                        pending.ws_a8 = (uint32_t)a8;
+                        nvmtl_vk_budget_charge(pending.alloc);
+                        nvmtl_commit_image(&pending);
+                        *out = pending;
+                        *placed = 1;
+                        return 0;
+                    }
+                    nvmtl_failed_image(&pending);
                     break;
                 }
-            }
-            if (reserved) {
-                pending.ws_rt = 2;
-                nvmtl_vk_budget_charge(pending.alloc);
-                nvmtl_commit_image(&pending);
-                *out = pending;
-                *placed = 1;
-                return 0;
+                nvmtl_failed_image(&pending);
+                if (attempt == 0 && nvmtl_ws_imgpool_evict(0u, est) > 0) continue;
+                break;
             }
         }
-        nvmtl_failed_image(&pending);
     }
     return nvmtl_vk_image_create_typed(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, out);
 }
@@ -4082,10 +4400,33 @@ static int nvmtl_spirv_ssbo_table(const void *spv, size_t n)
 static _Atomic unsigned long long g_g1_refused;
 static NSData *nvmtl_address_shader_g0(const void *data, size_t len, uint32_t flags, uint32_t *info);
 static NSData *nvmtl_address_shader_g_uncached(const void *data, size_t len, uint32_t flags, uint32_t *info);
+typedef struct { uint32_t magic; uint32_t info[4]; uint32_t spv_len; } nvmtl_addr_hdr;
+static _Atomic unsigned long gAddrHit, gAddrMiss, gAddrStored;
 static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t flags, uint32_t *info) {
     static NSMutableDictionary *cache; static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
-    NSMutableData *key = [NSMutableData dataWithBytes:&flags length:sizeof flags];
-    [key appendBytes:data length:len];
+    const BOOL xlateOk = nvmtl_xlate_ready() && xlate_lower && xlate_free;
+    const uint32_t ubo = nvmtl_table_ubo() ? 1u : 0u;
+    const uint32_t aguard = nvmtl_align_guard_on() ? 1u : 0u;
+    const uint32_t has_ex = xlate_lower_ex ? 1u : 0u;
+    const uint32_t cfg = (xlateOk ? 1u : 0u) | (ubo << 1) | (aguard << 2) | (has_ex << 3);
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    static const char tag[11] = "NVMTL_ADDR1";
+    CC_SHA256_Update(&ctx, tag, sizeof tag);
+    CC_SHA256_Update(&ctx, &flags, sizeof flags);
+    CC_SHA256_Update(&ctx, &cfg, sizeof cfg);
+    uint64_t slen = len;
+    CC_SHA256_Update(&ctx, &slen, sizeof slen);
+    if (data && len) {
+        for (size_t off = 0; off < len; off += (1u << 30)) {
+            size_t chunk = len - off;
+            if (chunk > (1u << 30)) chunk = (1u << 30);
+            CC_SHA256_Update(&ctx, (const uint8_t *)data + off, (CC_LONG)chunk);
+        }
+    }
+    CC_SHA256_Final(digest, &ctx);
+    NSData *key = [NSData dataWithBytes:digest length:sizeof digest];
     pthread_mutex_lock(&lk);
     NSArray *hit = cache[key];
     pthread_mutex_unlock(&lk);
@@ -4093,8 +4434,49 @@ static NSData *nvmtl_address_shader_g(const void *data, size_t len, uint32_t fla
         if (info) memcpy(info, [hit[1] bytes], 4 * sizeof *info);
         return hit[0] == (id)[NSNull null] ? nil : hit[0];
     }
+    const BOOL diskCacheOn = xlateOk && !getenv("NVMTL_ADDRCACHE_OFF") && !getenv("NVMTL_FCCACHE_OFF");
+    NSString *path = diskCacheOn ? nvmtl_spvcache_path_digest(digest, @"addr1") : nil;
+    if (path) {
+        NSData *blob = [NSData dataWithContentsOfFile:path];
+        nvmtl_addr_hdr hdr;
+        if (blob.length >= sizeof hdr) {
+            memcpy(&hdr, blob.bytes, sizeof hdr);
+            if (hdr.magic == 0x31524441u &&
+                hdr.spv_len >= 20 && (hdr.spv_len % 4) == 0 &&
+                blob.length == sizeof hdr + (size_t)hdr.spv_len) {
+                NSData *d = [NSData dataWithBytes:(const uint8_t *)blob.bytes + sizeof hdr length:hdr.spv_len];
+                if (nvmtl_is_spirv(d) && !(ubo && nvmtl_spirv_ssbo_table(d.bytes, d.length))) {
+                    nvmtl_cache_touch(path.fileSystemRepresentation);
+                    if (info) memcpy(info, hdr.info, sizeof hdr.info);
+                    pthread_mutex_lock(&lk);
+                    if (!cache || cache.count >= 4096) cache = [NSMutableDictionary new];
+                    cache[key] = @[d, [NSData dataWithBytes:hdr.info length:sizeof hdr.info]];
+                    pthread_mutex_unlock(&lk);
+                    unsigned long hn = ++gAddrHit;
+                    if (!(hn & (hn - 1)))
+                        nvlog("addr cache: HIT %u B (flags=%u) [%lu hit, %lu miss, %lu stored]",
+                              hdr.spv_len, flags, hn, (unsigned long)gAddrMiss, (unsigned long)gAddrStored);
+                    return d;
+                }
+            }
+        }
+    }
     uint32_t got[4] = {0};
     NSData *d = nvmtl_address_shader_g_uncached(data, len, flags, got);
+    if (diskCacheOn && path && d && nvmtl_is_spirv(d) && d.length <= UINT32_MAX) {
+        nvmtl_addr_hdr hdr;
+        hdr.magic = 0x31524441u;
+        memcpy(hdr.info, got, sizeof got);
+        hdr.spv_len = (uint32_t)d.length;
+        NSMutableData *outBlob = [NSMutableData dataWithCapacity:sizeof hdr + d.length];
+        [outBlob appendBytes:&hdr length:sizeof hdr];
+        [outBlob appendData:d];
+        if ([outBlob writeToFile:path atomically:YES]) gAddrStored++;
+    }
+    unsigned long mn = ++gAddrMiss;
+    if (!(mn & (mn - 1)))
+        nvlog("addr cache: miss %lu B (flags=%u) [%lu hit, %lu miss, %lu stored]",
+              (unsigned long)d.length, flags, (unsigned long)gAddrHit, mn, (unsigned long)gAddrStored);
     if (info) memcpy(info, got, sizeof got);
     pthread_mutex_lock(&lk);
     if (!cache || cache.count >= 4096) cache = [NSMutableDictionary new];
@@ -6973,6 +7355,7 @@ void nvmtl_vk_image_destroy(nvk_image *i)
 {
     if (g_state != 1 || !i || !i->img) return;
     if (nvmtl_vk_image_upload_barrier(i)) return;   // an async upload must finish before we free this image's memory (#96)
+    if (nvmtl_ws_imgpool_put(i)) return;
     g_img_gone++;
     if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
@@ -9406,6 +9789,24 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
     static _Atomic unsigned long long freed;
     const unsigned long long k = atomic_fetch_add(&freed, 1) + 1;
     if (!(k & (k - 1))) nvlog("psofree: %llu pipeline state(s) freed after their last command buffer completed", k);
+}
+
+static int nvmtl_ws_imgpool_scrub_one(nvk_image *im)
+{
+    if (g_state != 1 || !im || !im->img) return -1;
+    nvk_cmdbuf c;
+    if (nvmtl_vk_cmd_begin(NULL, &c)) return -1;
+    nvmtl_vk_cmd_barrier(&c);
+    const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (nvmtl_vk_cmd_clear_image(&c, im, zero)) {
+        nvmtl_vk_cmd_abandon(&c);
+        return -1;
+    }
+    img_to(&c, im, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+           VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+           VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    return nvmtl_vk_submit_wait_at(&c, "WS imgpool scrub");
 }
 
 #include "nvmtl_scanout.c"

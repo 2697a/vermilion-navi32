@@ -1508,21 +1508,37 @@ static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const 
         if (sizes[q] && payloads[q]) [key appendBytes:payloads[q] length:sizes[q]]; }
     free(ord);
     NSString *path = nvmtl_spvcache_path(key, @"lk1");
+    NSString *memoKey = path;
+    if (!memoKey) {
+        unsigned char h[CC_SHA256_DIGEST_LENGTH];
+        char hex[2 * CC_SHA256_DIGEST_LENGTH + 1];
+        CC_SHA256(key.bytes, (CC_LONG)key.length, h);
+        nvmtl_sha256_hex(h, hex);
+        memoKey = [NSString stringWithFormat:@"memo:%s.lk1.%s", hex, gXlateTag];
+    }
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    NSData *hit = (getenv("NVMTL_LINKCACHE_OFF") || getenv("NVMTL_FCCACHE_OFF")) ? nil : [NSData dataWithContentsOfFile:path];
-    uint32_t magic = 0;
-    if (hit.length >= 20 && hit.length % 4 == 0) {
-        memcpy(&magic, hit.bytes, 4);
-        if (magic == 0x07230203) {
-            unsigned long hn = ++gLkHit; nvmtl_cache_touch(path.fileSystemRepresentation);
-            if (!(hn & (hn - 1))) nvlog("link cache: HIT %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)hit.length,
-                                        (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gLkMiss, (unsigned long)gLkStored);
-            return hit;
-        }
+    const BOOL linkCacheOn = !getenv("NVMTL_LINKCACHE_OFF") && !getenv("NVMTL_FCCACHE_OFF");
+    NSData *hit = linkCacheOn ? [nvmtl_memo() objectForKey:memoKey] : nil;
+    if (nvmtl_is_spirv(hit)) {
+        unsigned long hn = ++gLkHit; if (path) nvmtl_cache_touch(path.fileSystemRepresentation);
+        if (!(hn & (hn - 1))) nvlog("link cache: HIT %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)hit.length,
+                                    (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gLkMiss, (unsigned long)gLkStored);
+        return hit;
+    }
+    hit = (linkCacheOn && path) ? [NSData dataWithContentsOfFile:path] : nil;
+    if (nvmtl_is_spirv(hit)) {
+        unsigned long hn = ++gLkHit; nvmtl_cache_touch(path.fileSystemRepresentation);
+        [nvmtl_memo() setObject:hit forKey:memoKey cost:hit.length];
+        if (!(hn & (hn - 1))) nvlog("link cache: HIT %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)hit.length,
+                                    (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gLkMiss, (unsigned long)gLkStored);
+        return hit;
     }
     unsigned long mn = ++gLkMiss;
     NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
-    if (result && path && [result writeToFile:path atomically:YES]) gLkStored++;
+    if (result) {
+        if (linkCacheOn && path && [result writeToFile:path atomically:YES]) gLkStored++;
+        if (linkCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
+    }
     if (!(mn & (mn - 1))) nvlog("link cache: miss %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)result.length,
                                 (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, (unsigned long)gLkHit, mn, (unsigned long)gLkStored);
     return result;
@@ -2216,7 +2232,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     id<MTLFunction> k = kIn;
     if (![(id)k isKindOfClass:[NVMTLFunction class]]) return k;
     NVMTLFunction *fn = (NVMTLFunction *)k;
-    if (fn->_air.length && (dylibs.count || [fn->_air rangeOfString:@"@air.dyld_lib_table"].location != NSNotFound)) {
+    if (fn->_air.length && (dylibs.count || (nvmtl_air_text_flags(fn->_air) & NVMTL_AIRF_DYLD_TABLE) != 0)) {
         NSError *de = nil; NVMTLFunction *df = nvmtl_link_dylibs(fn, dylibs, &de);
         if (!df) { if (err) *err = de; return nil; }
         fn = df;
@@ -2278,7 +2294,7 @@ id<MTLFunction> nvmtl_link_stage(id<MTLFunction> kIn, MTLLinkedFunctions *lfIn, 
     if (!syms || !mls) { free(syms); free(mls); if (err) *err = nvmtl_link_err(@"link table allocation failed"); return nil; }
     for (size_t i = 0; i < n; i++) { syms[i] = [keys[i] UTF8String]; mls[i] = [mods[keys[i]] UTF8String]; }
     BOOL usesTable = [fn->_air rangeOfString:@"!\"air.visible_function_table\""].location != NSNotFound
-                  || [fn->_air rangeOfString:@"!\"air.intersection_function_table\""].location != NSNotFound;
+                  || (nvmtl_air_text_flags(fn->_air) & NVMTL_AIRF_ISECT_TABLE) != 0;
     id failKey = nvmtl_link_failure_key(fn, mods, usesTable ? (lf.functions ?: @[]) : @[], fc);
     NSString *known = [nvmtl_link_failures() objectForKey:failKey];
     if (known) {

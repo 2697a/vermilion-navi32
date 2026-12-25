@@ -11,6 +11,7 @@
  * Cobalt64 does. The display pipe's own copies keep going to the console surface, which is off screen meanwhile.
  * Any failure gives the plane back and leaves this process on the CPU copy for good.
  */
+#include <syslog.h>
 #include "nvmtl_cd_trace.h"
 #include "scan_l10r_spv.h"   /* glslangValidator -V --vn scan_l10r_spv scan_l10r.comp -o scan_l10r_spv.h */
 #include "scan_scale_spv.h"  /* glslangValidator -V --vn scan_scale_spv scan_scale.comp -o scan_scale_spv.h */
@@ -109,6 +110,24 @@ static int g_scan_geom_wait;
    (.agents/findings/2026-11-20-b138-freeze-and-squat-loop.md); a different plane size is still refused. */
 static uint32_t g_scan_first_pw, g_scan_first_ph;
 
+static int nvmtl_scan_defer_drain_off(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("NVMTL_WS_DEFER_DRAIN_OFF");
+        env = (e && e[0] == '1') ? 1 : 0;
+        nvlog("ws gpu present: defer catch-up drain %s (NVMTL_WS_DEFER_DRAIN_OFF=%s)",
+              env ? "OFF" : "ON", e ? e : "unset");
+    }
+    if (env == 1) return 1;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-defer-drain-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&off, memory_order_relaxed);
+}
 // A parked item owns only immutable slot pixels and a value ticket. Never
 // retain the CB, re-import its IOSurface, or delay the GPU worker for vblank.
 // All state here is serialized with slot writes and teardown by g_scan_lock.
@@ -116,7 +135,51 @@ static nvcd_frame nvcd_parked;
 static uint64_t nvcd_parked_mc;
 static uint32_t nvcd_parked_fmt;
 static int nvcd_scheduled;
+static uint32_t nvcd_consec_deferred;
+static int nvcd_parked_catchup_held;
+static uint64_t nvcd_parked_hold_until;
+static uint64_t nvcd_last_vbl_num, nvcd_last_latch_ns, nvcd_vbl_ns;
+static uint64_t nvcd_vbl_cand_ns, nvcd_last_hold_ns, nvcd_sched_gen, nvcd_sched_delay;
+static uint64_t nvcd_drain_hits, nvcd_drain_timeouts;
+static void nvcd_update_vbl_locked(const struct nvmtl_scan_status *st){
+    if(st->last_latch_ns && st->frame_count){
+        if(nvcd_last_latch_ns && st->frame_count==nvcd_last_vbl_num+1 && st->last_latch_ns>nvcd_last_latch_ns){
+            const uint64_t dt=st->last_latch_ns-nvcd_last_latch_ns;
+            if(dt>=6000000ull && dt<=20000000ull){
+                if(!nvcd_vbl_ns){
+                    nvcd_vbl_ns=dt;
+                    nvcd_vbl_cand_ns=0;
+                } else if(dt>=(nvcd_vbl_ns*4ull)/5ull && dt<=(nvcd_vbl_ns*6ull)/5ull){
+                    nvcd_vbl_ns=(nvcd_vbl_ns*3ull+dt)/4ull;
+                    nvcd_vbl_cand_ns=0;
+                } else if(nvcd_vbl_cand_ns && dt>=(nvcd_vbl_cand_ns*9ull)/10ull && dt<=(nvcd_vbl_cand_ns*11ull)/10ull){
+                    nvcd_vbl_ns=(nvcd_vbl_cand_ns+dt)/2ull;
+                    nvcd_vbl_cand_ns=0;
+                } else {
+                    nvcd_vbl_cand_ns=dt;
+                }
+            }
+        }
+        if(st->last_latch_ns!=nvcd_last_latch_ns || st->frame_count!=nvcd_last_vbl_num){
+            nvcd_last_vbl_num=st->frame_count;
+            nvcd_last_latch_ns=st->last_latch_ns;
+        }
+    }
+}
 static void nvcd_cancel_locked(unsigned why){
+    nvcd_parked_catchup_held=0;
+    nvcd_parked_hold_until=0;
+    nvcd_scheduled=0;
+    nvcd_sched_delay=0;
+    nvcd_sched_gen++;
+    if(why==NVCD_RESET){
+        nvcd_consec_deferred=0;
+        nvcd_last_vbl_num=0;
+        nvcd_last_latch_ns=0;
+        nvcd_vbl_ns=0;
+        nvcd_vbl_cand_ns=0;
+        nvcd_last_hold_ns=0;
+    }
     if(!nvcd_parked.seq)return;
     nvcd_frame f=nvcd_parked;
     nvcd_parked.seq=0;
@@ -361,27 +424,69 @@ static unsigned nvcd_latch_action(const struct nvmtl_scan_status *st,unsigned sl
 }
 // Single outstanding callback. Never schedule a new task per incoming frame.
 static void nvcd_retry_locked(void);
-static void nvcd_schedule_locked(void){
-    if(nvcd_scheduled)return;
+static void nvcd_schedule_delay_locked(uint64_t delay_ns){
+    if(delay_ns<200000ull)delay_ns=200000ull;
+    if(nvcd_scheduled && delay_ns>=nvcd_sched_delay)return;
     nvcd_scheduled=1;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500000),
+    nvcd_sched_delay=delay_ns;
+    const uint64_t gen=++nvcd_sched_gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)delay_ns),
                    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{
         pthread_mutex_lock(&g_scan_lock);
-        nvcd_scheduled=0;
-        nvcd_retry_locked();
+        if(gen==nvcd_sched_gen){
+            nvcd_scheduled=0;
+            nvcd_sched_delay=0;
+            nvcd_retry_locked();
+        }
         pthread_mutex_unlock(&g_scan_lock);
     });
 }
+static void nvcd_schedule_locked(void){ nvcd_schedule_delay_locked(200000ull); }
 static void nvcd_retry_locked(void){
     if(!nvcd_parked.seq)return;
     if(g_scan.state!=1){nvcd_cancel_locked(NVCD_RESET);return;}
     struct nvmtl_scan_status st;
     if(!nvmtl_scan_owned_locked(&st,"latch"))return; // loss cancels the ticket
+    nvcd_update_vbl_locked(&st);
     unsigned act=nvcd_latch_action(&st,nvcd_parked.slot,nvcd_time()-nvcd_parked.ready>=16000000ull);
     if(st.slot[nvcd_parked.slot].mc!=nvcd_parked_mc ||
        ((st.flags^nvcd_parked_fmt)&NVMTL_SCANST_FMT10))act=NVCD_SLOT_CHANGED;
     if(act==NVCD_DEFER){nvcd_schedule_locked();return;}
     if(act){nvcd_cancel_locked(act);return;}
+    const uint64_t now_t=nvcd_time();
+    if(!nvmtl_scan_defer_drain_off() && nvcd_consec_deferred>=2 &&
+       nvcd_vbl_ns>=7500000ull && nvcd_vbl_ns<=20000000ull &&
+       now_t>=nvcd_parked.ready && (now_t-nvcd_parked.ready)<14500000ull){
+        if(!nvcd_parked_catchup_held){
+            const uint64_t margin_ns=1400000ull;
+            const uint64_t vbl_base=(st.last_latch_ns && st.last_latch_ns<=now_t &&
+                                     (now_t-st.last_latch_ns)<1000000ull)
+                                    ? st.last_latch_ns : now_t;
+            uint64_t hold_ns=(nvcd_vbl_ns>margin_ns)?(nvcd_vbl_ns-margin_ns):((nvcd_vbl_ns*80ull)/100ull);
+            if(hold_ns>13000000ull)hold_ns=13000000ull;
+            uint64_t deadline=vbl_base+hold_ns;
+            const uint64_t max_age_deadline=nvcd_parked.ready+14500000ull;
+            if(deadline>max_age_deadline)deadline=max_age_deadline;
+            if(deadline>now_t+200000ull){
+                nvcd_parked_catchup_held=1;
+                nvcd_parked_hold_until=deadline;
+                nvcd_last_hold_ns=deadline-now_t;
+                nvcd_schedule_delay_locked(deadline-now_t);
+                return;
+            }
+        } else if(now_t<nvcd_parked_hold_until){
+            nvcd_schedule_delay_locked(nvcd_parked_hold_until-now_t);
+            return;
+        } else {
+            nvcd_drain_timeouts++;
+            if(nvcd_drain_timeouts<=4 || (nvcd_drain_timeouts & (nvcd_drain_timeouts-1))==0 || (nvcd_drain_timeouts%256)==0)
+                syslog(LOG_NOTICE,"NVMTL: ws defer catch-up: timeout #%llu (drains=%llu vbl=%.2f ms hold=%.2f ms)",
+                       (unsigned long long)nvcd_drain_timeouts,(unsigned long long)nvcd_drain_hits,
+                       nvcd_vbl_ns/1e6,nvcd_last_hold_ns/1e6);
+        }
+    }
+    nvcd_parked_catchup_held=0;
+    nvcd_parked_hold_until=0;
     nvcd_frame f=nvcd_parked;nvcd_parked.seq=0;
     // Source writes after the fence cannot modify this private copy.
     // Only an accepted newer frame, a slot write or teardown can retire it.
@@ -515,6 +620,7 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
     }
     struct nvmtl_scan_status st;
     if (!nvmtl_scan_owned_locked(&st,"frame")) goto out;
+    nvcd_update_vbl_locked(&st);
     if(f){
         f->vbl=st.frame_count; f->presents=st.presents; f->latched=st.latched;
         f->replaced=st.replaced; f->front=st.front_slot; f->pending=st.pending_slot;
@@ -528,7 +634,7 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
     uint32_t k = UINT32_MAX;
     for (uint32_t n = 0; n < 3 && k == UINT32_MAX; n++) { const uint32_t c = (g_scan.next + n) % 3; const unsigned id=g_scan.slotId[c];
         if(id<3 && !g_scan.slotBusy[c] && st.slot[id].used && (st.slot[id].flags&7u)==4u &&
-           st.front_slot!=id && st.pending_slot!=id)k=c; }
+           st.front_slot!=id && st.pending_slot!=id && !(nvcd_parked.seq && nvcd_parked.slot==id))k=c; }
     if (k == UINT32_MAX) {
         if (g_scan.slotBusy[0] || g_scan.slotBusy[1] || g_scan.slotBusy[2]) g_scan.asyncDropsBusy++;
         if(f)f->reason=NVCD_BUSY; g_scan.drops++; nvmtl_e0("D sid %u dropped", sid); ret = 1; goto out;
@@ -660,12 +766,14 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
                 if (pf) { pf->reason = NVCD_RESET; doFinish = 1; }
                 goto async_done;
             }
+            nvcd_update_vbl_locked(&fresh);
             unsigned action = nvcd_latch_action(&fresh, jobSlotId, !pf);
             if (((jobFlags ^ fresh.flags) & NVMTL_SCANST_FMT10) ||
                 jobSlotMc != fresh.slot[jobSlotId].mc) action = NVCD_SLOT_CHANGED;
             if (pf && nvcd_stale(pf)) { doFinish = 1; goto async_done; }
             if (action == NVCD_DEFER && pf) {
                 nvcd_cancel_locked(NVCD_COALESCED);
+                nvcd_consec_deferred++;
                 nvcd_parked = *pf;
                 nvcd_parked.deferred = 1;
                 nvcd_parked_mc = fresh.slot[pf->slot].mc;
@@ -675,7 +783,13 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
                 goto async_done;
             }
             if (action) { if (pf) { pf->reason = action; doFinish = 1; } goto async_done; }
+            const int drained = (nvcd_parked.seq && nvcd_parked_catchup_held);
             nvcd_cancel_locked(NVCD_COALESCED);
+            nvcd_consec_deferred = 0;
+            if (drained && (++nvcd_drain_hits <= 8 || (nvcd_drain_hits & (nvcd_drain_hits - 1)) == 0 || (nvcd_drain_hits % 256) == 0))
+                syslog(LOG_NOTICE, "NVMTL: ws defer catch-up: drain #%llu (timeouts=%llu vbl=%.2f ms hold=%.2f ms)",
+                       (unsigned long long)nvcd_drain_hits, (unsigned long long)nvcd_drain_timeouts,
+                       nvcd_vbl_ns / 1e6, nvcd_last_hold_ns / 1e6);
             uint64_t o[3];
             if (pf) { pf->pending_at_flip = fresh.pending_slot; pf->flip = nvcd_time(); }
             int present_rc = g_scan.present(g_dev, jobSlotId, o);
@@ -737,12 +851,14 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
     if(f){f->ready=t1;if(nvcd_stale(f)){ret=1;goto out;}}
     struct nvmtl_scan_status fresh;
     if(!nvmtl_scan_owned_locked(&fresh,"pre-flip"))goto out;
+    nvcd_update_vbl_locked(&fresh);
     unsigned action=nvcd_latch_action(&fresh,g_scan.slotId[k],!f);
     if(((st.flags^fresh.flags)&NVMTL_SCANST_FMT10) ||
        st.slot[g_scan.slotId[k]].mc!=fresh.slot[g_scan.slotId[k]].mc)action=NVCD_SLOT_CHANGED;
     if(f && nvcd_stale(f)){ret=1;goto out;}
     if(action==NVCD_DEFER && f){
         nvcd_cancel_locked(NVCD_COALESCED);
+        nvcd_consec_deferred++;
         nvcd_parked=*f;
         nvcd_parked.deferred=1;
         nvcd_parked_mc=fresh.slot[f->slot].mc;
@@ -752,7 +868,15 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
         f=NULL;ret=1;goto out; // retry owns the only completion
     }
     if(action){if(f)f->reason=action;ret=1;goto out;}
-    nvcd_cancel_locked(NVCD_COALESCED);
+    {
+        const int drained = (nvcd_parked.seq && nvcd_parked_catchup_held);
+        nvcd_cancel_locked(NVCD_COALESCED);
+        nvcd_consec_deferred = 0;
+        if (drained && (++nvcd_drain_hits <= 8 || (nvcd_drain_hits & (nvcd_drain_hits - 1)) == 0 || (nvcd_drain_hits % 256) == 0))
+            syslog(LOG_NOTICE, "NVMTL: ws defer catch-up: drain #%llu (timeouts=%llu vbl=%.2f ms hold=%.2f ms)",
+                   (unsigned long long)nvcd_drain_hits, (unsigned long long)nvcd_drain_timeouts,
+                   nvcd_vbl_ns / 1e6, nvcd_last_hold_ns / 1e6);
+    }
     if(f){f->pending_at_flip=fresh.pending_slot;f->flip=nvcd_time();}
     int present_rc=g_scan.present(g_dev,g_scan.slotId[k],o);
     if(f){
@@ -937,6 +1061,7 @@ int nvmtl_vk_scanout_direct_present(uint32_t slotIdx, uint32_t slotId, uint64_t 
         if (f) { f->reason = NVCD_RESET; doFinish = 1; }
         goto done;
     }
+    nvcd_update_vbl_locked(&fresh);
     if (f) {
         f->vbl = fresh.frame_count; f->presents = fresh.presents; f->latched = fresh.latched;
         f->replaced = fresh.replaced; f->front = fresh.front_slot; f->pending = fresh.pending_slot;
@@ -947,6 +1072,7 @@ int nvmtl_vk_scanout_direct_present(uint32_t slotIdx, uint32_t slotId, uint64_t 
     if (f && nvcd_stale(f)) { doFinish = 1; goto done; }
     if (action == NVCD_DEFER && f) {
         nvcd_cancel_locked(NVCD_COALESCED);
+        nvcd_consec_deferred++;
         nvcd_parked = *f;
         nvcd_parked.deferred = 1;
         nvcd_parked_mc = fresh.slot[slotId].mc;
@@ -960,7 +1086,15 @@ int nvmtl_vk_scanout_direct_present(uint32_t slotIdx, uint32_t slotId, uint64_t 
         if (f) { f->reason = action; doFinish = 1; }
         goto done;
     }
-    nvcd_cancel_locked(NVCD_COALESCED);
+    {
+        const int drained = (nvcd_parked.seq && nvcd_parked_catchup_held);
+        nvcd_cancel_locked(NVCD_COALESCED);
+        nvcd_consec_deferred = 0;
+        if (drained && (++nvcd_drain_hits <= 8 || (nvcd_drain_hits & (nvcd_drain_hits - 1)) == 0 || (nvcd_drain_hits % 256) == 0))
+            syslog(LOG_NOTICE, "NVMTL: ws defer catch-up: drain #%llu (timeouts=%llu vbl=%.2f ms hold=%.2f ms)",
+                   (unsigned long long)nvcd_drain_hits, (unsigned long long)nvcd_drain_timeouts,
+                   nvcd_vbl_ns / 1e6, nvcd_last_hold_ns / 1e6);
+    }
     uint64_t o[3];
     if (f) { f->pending_at_flip = fresh.pending_slot; f->flip = nvcd_time(); }
     int present_rc = g_scan.present(g_dev, slotId, o);
