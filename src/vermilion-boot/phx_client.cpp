@@ -130,6 +130,8 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxbo_vram_proc);
         sysctl_register_oid(&sysctl__debug_phxbo_vram_selftest);
         sysctl_register_oid(&sysctl__debug_phxbo_vram_stat);
+        sysctl_register_oid(&sysctl__debug_phxbo_ws_pid);
+        sysctl_register_oid(&sysctl__debug_phxbo_ws_stat);
         sysctl_register_oid(&sysctl__debug_phxgpu_time_on);        // b157
         sysctl_register_oid(&sysctl__debug_phxgpu_time_reset);
         sysctl_register_oid(&sysctl__debug_phxgpu_time);
@@ -234,10 +236,25 @@ bool IOAccelPhxNativeClient::initWithTask(task_t owningTask, void *securityID, U
         return false;
     privileged = clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
     task = owningTask;
+    char name[32] = {};
+    proc_selfname(name, sizeof name);
+    if (task == current_task() && !strcmp(name, "WindowServer")) {
+        OSObject *value = copyClientEntitlement(task, "com.apple.private.iomfb.set-block-client-profile");
+        OSString *profile = OSDynamicCast(OSString, value);
+        wsEntitled = profile && profile->isEqualTo("windowserver");
+        if (value) value->release();
+        if (wsEntitled) wsOpener = proc_selfpid();
+    }
     lock = IOLockAlloc();
     bos = static_cast<Bo *>(IOMallocZero(sizeof(Bo) * PHXN_MAX_BOS));
     maps = static_cast<Map *>(IOMallocZero(sizeof(Map) * kMaxMaps));
     return lock && bos && maps;
+}
+
+bool IOAccelPhxNativeClient::wsCaller() const {
+    if (!wsEntitled || !owner || !wsPoolReady() || task != current_task()) return false;
+    return phxvram::wsIdentity(wsEntitled, task == current_task(), owner->activeScanOwner(this),
+                              kauth_getuid(), proc_selfppid(), proc_selfpid(), wsOpener);
 }
 
 bool IOAccelPhxNativeClient::start(IOService *provider) {
@@ -277,10 +294,17 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     const bool idle = !vmid || waitGpuPastLast("close");
     if (lock)
         IOLockLock(lock);
-    if (idle)
+    if (idle && !leaked)
         freeAll();
-    else
-        leaked = true;   // BOs stay wired and mapped for the rest of the boot
+    else if (!idle && !leaked) {
+        // No retirement proof. Preserve the existing leak policy and the WS
+        // charge, including BOs which will now skip boRelease entirely.
+        if (bos)
+            for (uint32_t h = 1; h < PHXN_MAX_BOS; ++h)
+                if (bos[h].md && bos[h].wsPrivate)
+                    gWsPrivate.quarantine(bos[h].size);
+        leaked = true;
+    }
     if (lock)
         IOLockUnlock(lock);
     if (vmid && owner) {
@@ -454,7 +478,8 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.abi_version = PHXN_ABI_VERSION;
     inf.kext_build = PHX_KEXT_BUILD;
     inf.reserved[2] = PHXN_ABI_MINOR;
-    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT | (owner->vcnSubmitReady() ? PHXN_INFO_VCN : 0u);
+    inf.flags = PHXN_INFO_S1B_POSITIVE | PHXN_INFO_NATIVE_BOOT | PHXN_INFO_BO_POLICY | PHXN_INFO_WS_PRIVATE_POLICY |
+                (owner->vcnSubmitReady() ? PHXN_INFO_VCN : 0u);
     inf.vmid = PHXN_VMID;
     inf.gb_addr_config = gGbAddrConfig;
     inf.gc_version = gGcVersion;
@@ -530,39 +555,61 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     if (f & (PHX_AMDGPU_GEM_CREATE_ENCRYPTED | PHX_AMDGPU_GEM_CREATE_CP_MQD_GFX9 | PHX_AMDGPU_GEM_CREATE_PREEMPTIBLE))
         return kIOReturnUnsupported;
 
+    const bool scoped = (f & PHXN_BO_WS_TEXTURE) != 0;
+    // Tagged requests never inherit the legacy list. Ordinary WS BOs stay on system pages.
+    const bool admitted = scoped ? wsCaller() :
+        (!wsEntitled && (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) && !(f & PHXN_BO_FORCE_SYSTEM) && phxBoVramProcOn());
+    auto route = phxvram::routeBo(d, f, admitted, size, kHiTotal - hiUsed);
+    if (route == phxvram::BoRoute::Invalid)
+        return kIOReturnBadArgument;
+    uint64_t ticket = 0;
+    if (scoped && wsEntitled && task == current_task()) {
+        ticket = gWsPrivate.reserve(route == phxvram::BoRoute::Private ? static_cast<uint32_t>(wsOpener) : 0u, size);
+        if (!ticket) route = phxvram::BoRoute::System;
+    }
+    const auto reply = [this, a, f](uint32_t h) {
+        const Bo &b = bos[h];
+        a->scalarOutput[0] = h;
+        a->scalarOutput[1] = b.size;
+        a->scalarOutput[2] = b.domain;
+        a->scalarOutput[3] = phxvram::placementBits(f, b.bits, b.vram, b.visVram);
+        return kIOReturnSuccess;
+    };
+
     uint32_t domain, bits;
     uint64_t *pool;
     // b156 (thread 02 part B, M1): real VRAM for an opted-in process's NO_CPU_ACCESS BO, cleared on the GPU before the
     // handle exists (phx_vram.cpp). Counted against the hi budget as before. Any failure: system memory as before.
-    if (phxBoVramWanted(d, f) && hiUsed + size <= kHiTotal) {
+    if (route == phxvram::BoRoute::Private) {
         uint32_t hv = 1;
         while (hv < PHXN_MAX_BOS && bos[hv].md)
             hv++;
         const uint64_t off = hv < PHXN_MAX_BOS ? owner->vramPoolAlloc(size) : 0;
+        bool returned = !off;
         if (off) {
             IOBufferMemoryDescriptor *anchor = nullptr;
             if (owner->vramClear(off, size) != kIOReturnSuccess) {
                 OSIncrementAtomic64(&gVramLeaked);   // the GPU may not have finished with the range: never handed out again
-            } else if ((anchor = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, 4096, PAGE_SIZE))) {
+            } else if ((anchor = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, 4096, PAGE_SIZE)) &&
+                       (!scoped || (wsCaller() && gWsPrivate.commit(ticket)))) {
                 hiUsed += size;
                 OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[1]);
                 bos[hv] = Bo{anchor, size, 4, PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED, nullptr, false};
                 bos[hv].vram = off;
-                a->scalarOutput[0] = hv;
-                a->scalarOutput[1] = size;
-                a->scalarOutput[2] = 4;
-                a->scalarOutput[3] = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
-                return kIOReturnSuccess;
+                bos[hv].wsPrivate = scoped;
+                return reply(hv);
             } else {
-                owner->vramPoolFree(off, size);
+                if (anchor) anchor->release();
+                returned = owner->vramPoolFree(off, size);
             }
         }
+        if (ticket) gWsPrivate.cancel(size, returned);
         OSIncrementAtomic64(&gVramFallbacks);
     }
     // b159: real CPU-visible VRAM inside the BAR0 window (1 GiB with the vermilion-trust-bar1g stage) for an opted-in
     // process's VRAM BO the CPU may map: cleared on the GPU, CPU-mapped write-combined through BAR0, and the kernel's
     // own view (fence writes, IB checks) is its BAR0 address. Any failure: system memory as before.
-    if (phxBoVisVramWanted(d, f) && visUsed + size <= owner->vramVisTotal()) {
+    if (route == phxvram::BoRoute::Bar && visUsed + size <= owner->vramVisTotal()) {
         uint32_t hv = 1;
         while (hv < PHXN_MAX_BOS && bos[hv].md)
             hv++;
@@ -579,11 +626,7 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
                 bos[hv].vram = off;
                 bos[hv].visVram = true;
                 OSIncrementAtomic64(&gVramVisBos);
-                a->scalarOutput[0] = hv;
-                a->scalarOutput[1] = size;
-                a->scalarOutput[2] = 4;
-                a->scalarOutput[3] = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
-                return kIOReturnSuccess;
+                return reply(hv);
             } else {
                 owner->vramVisRelease(nullptr, off, size);
             }
@@ -663,11 +706,7 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     *pool += size;
     OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[pool == &visUsed ? 0 : pool == &hiUsed ? 1 : 2]);
     bos[h] = Bo{md, size, domain, bits, static_cast<uint8_t *>(md->getBytesNoCopy()), false};
-    a->scalarOutput[0] = h;
-    a->scalarOutput[1] = size;
-    a->scalarOutput[2] = domain;
-    a->scalarOutput[3] = bits;
-    return kIOReturnSuccess;
+    return reply(h);
 }
 
 IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
@@ -786,12 +825,18 @@ void IOAccelPhxNativeClient::boRelease(Bo &b) {
     // seqno, or the client's last submission); finishFree and freeAll unmapped it first. Otherwise (free() without the
     // close's wait) it is never handed out again in this boot.
     if (b.vram && owner) {
-        if (owner->gpuRetired() < (b.freeSeq ? b.freeSeq : lastSeq))
+        if (owner->gpuRetired() < (b.freeSeq ? b.freeSeq : lastSeq)) {
             OSIncrementAtomic64(&gVramLeaked);
-        else if (b.visVram)
+            if (b.wsPrivate) gWsPrivate.quarantine(b.size);
+        } else if (b.visVram)
             owner->vramVisRelease(b.md, b.vram, b.size);   // b159: parked while a CPU map still holds its pages
-        else
-            owner->vramPoolFree(b.vram, b.size);
+        else {
+            const bool returned = owner->vramPoolFree(b.vram, b.size);
+            if (b.wsPrivate) {
+                if (returned) gWsPrivate.retire(b.size);
+                else gWsPrivate.quarantine(b.size);
+            }
+        }
     }
     if (b.host)
         b.md->complete();

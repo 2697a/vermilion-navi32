@@ -51,7 +51,7 @@ public:
     IOReturn vmMapVram(uint32_t vmid, uint64_t va, uint64_t vramOff, uint64_t size);
     // b156 (phx_vram.cpp): VRAM-backed client BOs
     uint64_t vramPoolAlloc(uint64_t bytes);                     // a VRAM offset, 0 = none
-    void vramPoolFree(uint64_t off, uint64_t bytes);
+    bool vramPoolFree(uint64_t off, uint64_t bytes);
     IOReturn vramFill(uint64_t off, uint64_t bytes, uint32_t value, uint64_t *ns);
     IOReturn vramClear(uint64_t off, uint64_t bytes);           // zeros, counted in debug.phxbo_vram_stat
     int vramSelftest();
@@ -72,6 +72,13 @@ public:
     IOReturn scanRelease(const void *who, uint64_t out[2]);   // also when `who` closes; idempotent
     int scanLayoutFor(uint64_t bytes, phxscanlay::Layout *l) const;   // b126: PhxScanLayout.h's choice for the live registers
     int scanLayoutStat(char *buf, size_t cap);                        // b126: debug.phxscan_layout (reads registers only)
+    bool activeScanOwner(const void *who) const {
+        if (!scanLock) return false;
+        IOLockLock(scanLock);
+        const bool active = gScanOn && scan.acquired && scan.owner == who;
+        IOLockUnlock(scanLock);
+        return active;
+    }
     bool scanHeldBy(const void *who) const { return scan.owner == who; }
     // b82 (M7 S2, phx_pipe2.cpp): register access for the pipe-1 engine, and one VRAM dword through MM_INDEX/MM_DATA
     uint32_t p2Rd(uint32_t reg) const;
@@ -541,6 +548,7 @@ private:
         uint64_t scanVram{0};
         uint64_t freeSeq{0};      // freed by the client, released once the GPU retires this seqno (b52); 0 = live
         uint64_t vram{0};         // b156: a VRAM-backed BO's pool offset (md is a 4 KiB anchor, kva NULL); 0 = system pages
+        bool wsPrivate{false};    // b174: charge held until successful pool return
         bool visVram{false};      // b159: vram is inside BAR0: md covers its BAR pages (CPU maps), kva the kernel's BAR view
     };
     struct Map {
@@ -596,6 +604,9 @@ private:
 
     PhxBringup *owner{nullptr};
     IOLock *lock{nullptr};
+    bool wsEntitled{false};
+    int wsOpener{0};
+    bool wsCaller() const;
     bool privileged{false};
     bool hello{false};
     bool sessionClaimed{false};

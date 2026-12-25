@@ -208,11 +208,26 @@ enum {
 #define PHXN_INFO_S1B_POSITIVE (1u << 1)
 #define PHXN_INFO_NATIVE_BOOT  (1u << 2)
 #define PHXN_INFO_VCN          (1u << 3)   /* b69: VCN0 adopted and MMHUB VM on: VCN_ENC submissions are accepted */
+#define PHXN_INFO_BO_POLICY    (1u << 4)   /* b173: BoCreate understands the two flags below. Check before use. */
+
+#define PHXN_INFO_WS_PRIVATE_POLICY (1u << 5) /* b174 supports the WS scope. It boots disabled. */
+/* WS_TEXTURE is only valid with PREFER_PRIVATE_VRAM and NO_CPU_ACCESS.
+ * The client must negotiate WS_PRIVATE_POLICY first. Unavailable storage falls back to system pages. */
+#define PHXN_BO_WS_TEXTURE (1u << 28)
+
+/* Optional Darwin-only phxn_gem_create_in.domain_flags, mutually exclusive.
+ * FORCE_SYSTEM skips both physical VRAM pools. PREFER_PRIVATE_VRAM requires VRAM + NO_CPU_ACCESS
+ * and the existing process admission checks. It can fall back to system pages. Older kexts ignore both. */
+#define PHXN_BO_FORCE_SYSTEM        (1u << 29)
+#define PHXN_BO_PREFER_PRIVATE_VRAM (1u << 30)
 
 /* BoCreate scalar out [3] */
 #define PHXN_PLACED_CPU_MAPPABLE (1u << 0)
 #define PHXN_PLACED_ZEROED       (1u << 1)
 #define PHXN_PLACED_HI_POOL      (1u << 2)
+/* Returned only for explicit policy requests. HI_POOL denotes accounting and may include system pages. */
+#define PHXN_PLACED_POLICY_ACK   (1u << 3)
+#define PHXN_PLACED_PRIVATE_VRAM (1u << 4) /* actual non-BAR VRAM backing */
 
 #define PHXN_CS_HAS_FENCE (1u << 0)
 

@@ -132,12 +132,13 @@ uint64_t PhxBringup::vramPoolAlloc(uint64_t bytes) {
     return off;
 }
 
-void PhxBringup::vramPoolFree(uint64_t off, uint64_t bytes) {
+bool PhxBringup::vramPoolFree(uint64_t off, uint64_t bytes) {
     if (!vramLock || !vpool)
-        return;
+        return false;
     IOLockLock(vramLock);
-    phxvram::release(*vpool, off, bytes);
+    const bool returned = phxvram::release(*vpool, off, bytes);
     IOLockUnlock(vramLock);
+    return returned;
 }
 
 // The GPU fills [off, off + bytes) of VRAM with `value` and the call waits for it (at most 2 s per IB of up to
@@ -387,7 +388,8 @@ static bool phxBoVramProcOn() {
     char me[32] = {0};
     proc_selfname(me, sizeof me);
     const size_t ml = strlen(me);
-    if (!ml)
+    // The compositor cannot opt into legacy BO placement, including the BAR path.
+    if (!ml || !strcmp(me, "WindowServer"))
         return false;
     for (const char *p = gBoVramProc; *p;) {
         const char *e = p;
@@ -399,16 +401,37 @@ static bool phxBoVramProcOn() {
     return false;
 }
 
-// Is this BOCREATE (in the calling process) one for the pool?
-static bool phxBoVramWanted(uint64_t domains, uint64_t flags) {
-    return (domains & PHX_AMDGPU_GEM_DOMAIN_VRAM) && (flags & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) &&
-           !(flags & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) && phxBoVramProcOn();
+// b174. A privileged controller pins this boot's WindowServer PID. The PID
+// alone grants nothing. Prove the task and active scan owner again at commit.
+static phxvram::WsBudget gWsPrivate{};
+static bool wsPoolReady() {
+    return gBoVram == 1 && gBoVramSelftest == 1 && !vramClearStopped();
 }
-
-// b159: one for the CPU-visible pool inside BAR0 (a VRAM BO the CPU may map)?
-static bool phxBoVisVramWanted(uint64_t domains, uint64_t flags) {
-    return (domains & PHX_AMDGPU_GEM_DOMAIN_VRAM) && !(flags & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && phxBoVramProcOn();
+static int phxWsPidSysctl SYSCTL_HANDLER_ARGS {
+    int pid = static_cast<int>(gWsPrivate.pid());
+    const int err = sysctl_handle_int(oidp, &pid, 0, req);
+    if (err || !req->newptr) return err;
+    if (kauth_getuid() != 0) return EPERM;
+    if (pid < 0 || pid == 1) return EINVAL;
+    if (pid && !wsPoolReady()) return EPERM;
+    gWsPrivate.configure(static_cast<uint32_t>(pid));
+    return 0;
 }
+SYSCTL_PROC(_debug, OID_AUTO, phxbo_ws_pid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            phxWsPidSysctl, "I", "b174: pin WindowServer for explicitly scoped private textures only, 0 disables");
+static int phxWsStatSysctl SYSCTL_HANDLER_ARGS {
+    char b[448];
+    const auto &w = gWsPrivate;
+    const auto pid = w.pid();
+    const int n = snprintf(b, sizeof b, "enabled=%u pid=%u used_bytes=%llu peak_bytes=%llu requests=%llu "
+                           "placed=%llu fallback=%llu released=%llu limit_bytes=%llu withheld_bytes=%llu ready=%u",
+                           pid && wsPoolReady() ? 1u : 0u, pid, w.used(), w.peak(), w.requests(), w.placed(),
+                           w.fallback(), w.released(), w.limit, w.withheld(), wsPoolReady() ? 1u : 0u);
+    if (n < 0 || static_cast<size_t>(n) >= sizeof b) return EOVERFLOW;
+    return SYSCTL_OUT(req, b, static_cast<size_t>(n) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxbo_ws_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxWsStatSysctl, "A", "b174: private compositor placement accounting");
 
 static int phxBoVramSysctl SYSCTL_HANDLER_ARGS {
     int v = gBoVram;
@@ -419,6 +442,7 @@ static int phxBoVramSysctl SYSCTL_HANDLER_ARGS {
         return EINVAL;
     if (v == 1 && (gBoVramSelftest != 1 || vramClearStopped()))
         return EPERM;   // debug.phxbo_vram_selftest first, in this boot
+    if (!v) gWsPrivate.configure(0);
     gBoVram = v;
     return 0;
 }
