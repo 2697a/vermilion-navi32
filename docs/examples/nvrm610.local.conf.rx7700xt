@@ -1,0 +1,29 @@
+# RX 7700 XT (Navi 32, 12 GiB) 推荐本地配置示例
+# 部署位置：/Library/GPUBundles/nvmtl/nvrm610.local.conf
+# 说明：
+#   - 此文件优先级高于 nvrm610.conf，不会被 phxboot.sh 重写。
+#   - 显式传入的进程环境变量优先级高于本文件。
+#   - 若需针对单个应用开启 VCN 硬件编码，可取消注释并填写对应进程名。
+
+# 通用加速与异步传输
+NVMTL_FASTGATE=1
+NVMTL_ASYNC_SURFACE_IN=ws
+NVMTL_ASYNC_TEX_UPLOAD=ws
+# NVMTL_NVENCVT=YourAppName
+
+# WindowServer 扫描输出与单提交直通 (Metal43R–Metal45R)
+NVMTL_WS_CAPTURE_GPU_OUT=1
+NVMTL_WS_SCANOUT_ASYNC_WAIT=1
+NVMTL_WS_SCANOUT_TILED=1
+NVMTL_WS_SCANOUT_DIRECT_VRAM=1
+NVMTL_WS_SKIP_CDQUEUE=1
+NVMTL_WS_SCANOUT_DIRECT_SLOT=1
+NVMTL_WS_ASSEMBLY_SKIP_HOST=1
+
+# WindowServer 私有 GDDR6 显存纹理与堆 (配合 b175 512 MiB 预算与 Metal50R 异步清零池)
+NVMTL_WS_RT_VRAM=1
+NVMTL_WS_FLATTEN_TILED=1
+NVMTL_WS_CAPTURE_TILED=1
+NVMTL_WS_HOST_PIN=1
+NVMTL_WS_HEAP_VRAM=1
+NVMTL_WS_WRITABLE_TILED=1
