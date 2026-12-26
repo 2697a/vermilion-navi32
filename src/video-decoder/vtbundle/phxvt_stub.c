@@ -20,6 +20,8 @@ __attribute__((visibility("default"))) int32_t PhxVideoDecoder_CreateInstance(ui
         return kPhxCouldNotFindDecoder;
     if (codec == 'av01' && access("/Library/GPUBundles/nvmtl/phxdec-av1", F_OK) != 0)
         return kPhxCouldNotFindDecoder;
+    if (codec == 'avc1' && access("/Library/GPUBundles/nvmtl/phxdec-noh264", F_OK) == 0)
+        return kPhxCouldNotFindDecoder;
     dispatch_once(&once, ^{
         void *h = dlopen(PHXVT_DECODER, RTLD_NOW | RTLD_LOCAL);
         if (h)

@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 2697a <24308269+2697a@users.noreply.github.com>
+Date: Fri, 26 Dec 2026 00:26:00 +0800
+Subject: [PATCH] hwcontext_vulkan: guard VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME for Vulkan-Headers 1.4+
+
+---
+diff --git a/libavutil/hwcontext_vulkan.c b/libavutil/hwcontext_vulkan.c
+index 6317ab7..b896eef 100644
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -421,7 +421,9 @@ static const VulkanOptExtension optional_instance_exts[] = {
+ 
+ static const VulkanOptExtension optional_device_exts[] = {
+     /* Misc or required by other extensions */
++#ifdef VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME
+     { VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,               FF_VK_EXT_NO_FLAG                },
++#endif
+     { VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,                  FF_VK_EXT_PUSH_DESCRIPTOR        },
+     { VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME,                FF_VK_EXT_DESCRIPTOR_BUFFER,     },
+     { VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,              FF_VK_EXT_DEVICE_DRM             },

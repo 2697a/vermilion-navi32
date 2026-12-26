@@ -270,7 +270,8 @@ typedef struct {
     VTVideoDecoderSession session;
     CMVideoFormatDescriptionRef fd;
     PhxEngine *eng;
-    int av1;   // the session decodes AV1 ('av01', extradata = av1C), else HEVC
+    int av1;   // the session decodes AV1 ('av01', extradata = av1C)
+    int h264;  // the session decodes H.264 ('avc1', extradata = avcC)
     int bit_depth, failures, dead;
     uint64_t frames, emitted;
     unsigned temporal, finishes, dropped_at_end, dno;   // measurement: temporal-flag samples, FinishDelayedFrames calls, held pictures dropped
@@ -411,8 +412,9 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession s, CMVid
     const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fd);
     NOTE("StartSession enter: %c%c%c%c %dx%d", FCC(st), dim.width, dim.height);
     const int av1 = st == 'av01';
-    if (st != 'hvc1' && st != 'hev1' && !av1) {
-        NOTE("StartSession: subtype not HEVC or AV1 -> %d", (int)kVTVideoDecoderUnsupportedDataFormatErr);
+    const int h264 = st == 'avc1';
+    if (st != 'hvc1' && st != 'hev1' && !av1 && !h264) {
+        NOTE("StartSession: subtype not HEVC, AV1 or H.264 -> %d", (int)kVTVideoDecoderUnsupportedDataFormatErr);
         return kVTVideoDecoderUnsupportedDataFormatErr;
     }
     // HEVC with alpha (Memoji, stickers): ContainsAlphaChannel is a CFNumber 1 there, not a CFBoolean; AlphaChannelMode
@@ -428,14 +430,24 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession s, CMVid
         return kVTVideoDecoderUnsupportedDataFormatErr;
     }
     CFDictionaryRef atoms = CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms);
-    CFDataRef hvcc = atoms ? CFDictionaryGetValue(atoms, av1 ? CFSTR("av1C") : CFSTR("hvcC")) : NULL;
+    CFStringRef atom_key = av1 ? CFSTR("av1C") : h264 ? CFSTR("avcC") : CFSTR("hvcC");
+    CFDataRef hvcc = atoms ? CFDictionaryGetValue(atoms, atom_key) : NULL;
     if (!hvcc || CFGetTypeID(hvcc) != CFDataGetTypeID()) {
-        NOTE("StartSession: no %s atom (atoms %p) -> %d", av1 ? "av1C" : "hvcC", (const void *)atoms, (int)kVTVideoDecoderBadDataErr);
+        NOTE("StartSession: no %s atom (atoms %p) -> %d", av1 ? "av1C" : h264 ? "avcC" : "hvcC", (const void *)atoms, (int)kVTVideoDecoderBadDataErr);
         return kVTVideoDecoderBadDataErr;
     }
     const uint8_t *hb = CFDataGetBytePtr(hvcc);
     const size_t hn = (size_t)CFDataGetLength(hvcc);
-    int bd = av1 ? 8 : bit_depth_of(fd, hb, hn);
+    int bd = (av1 || h264) ? 8 : bit_depth_of(fd, hb, hn);
+    if (h264) {   // avcC: byte 0 = version 1, byte 1 = AVCProfileIndication. VCN4 H.264 decodes 8-bit 4:2:0
+                  // (Baseline 66, Main 77, Extended 88, High 100); reject High 10 (110) / 4:2:2 (122) / 4:4:4 (244).
+        if (hn < 7 || hb[0] != 1 || (hb[1] != 66 && hb[1] != 77 && hb[1] != 88 && hb[1] != 100)) {
+            NOTE("StartSession: H.264 profile %u unsupported on VCN4 (avcC %zu bytes) -> %d",
+                 hn > 1 ? (unsigned)hb[1] : 0u, hn, (int)kVTVideoDecoderUnsupportedDataFormatErr);
+            return kVTVideoDecoderUnsupportedDataFormatErr;
+        }
+        bd = 8;
+    }
     if (av1) {   // av1C byte 1: seq_profile in the top 3 bits; byte 2: high_bitdepth 0x40, twelve_bit 0x20, monochrome 0x10,
                  // chroma_subsampling_x 0x08, chroma_subsampling_y 0x04. VCN4 decodes Main (profile 0): 4:2:0, 8 or 10 bit
         if (hn < 4 || (hb[0] & 0x7f) != 1 || (hb[1] >> 5) != 0 || (hb[2] & 0x30) || (hb[2] & 0x0c) != 0x0c) {
@@ -452,7 +464,7 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession s, CMVid
     PhxDec *p = ST(d);
     pthread_mutex_lock(&p->lock);
     teardown(p);
-    p->eng = engine_open(av1 ? AV_CODEC_ID_AV1 : AV_CODEC_ID_HEVC, hb, hn);
+    p->eng = engine_open(av1 ? AV_CODEC_ID_AV1 : h264 ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC, hb, hn);
     if (!p->eng) {
         pthread_mutex_unlock(&p->lock);
         NOTE("StartSession: no engine, VideoToolbox falls back");
@@ -460,6 +472,7 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession s, CMVid
     }
     p->bit_depth = bd;
     p->av1 = av1;
+    p->h264 = h264;
     Boolean full = false;
     CFBooleanRef fr = CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_FullRangeVideo);
     if (fr && CFGetTypeID(fr) == CFBooleanGetTypeID())
@@ -494,7 +507,7 @@ static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession s, CMVid
         }
     }
     NOTE("StartSession output pool threshold %d%s", p->pool_max, p->pool_max ? "" : " (unbounded)");
-    NOTE("StartSession %s %dx%d %d-bit %s -> %d (%s)", av1 ? "AV1" : "HEVC", dim.width, dim.height, bd, full ? "full" : "video", (int)r,
+    NOTE("StartSession %s %dx%d %d-bit %s -> %d (%s)", av1 ? "AV1" : h264 ? "H.264" : "HEVC", dim.width, dim.height, bd, full ? "full" : "video", (int)r,
          p->eng->direct == 1 ? "cached GPU copy into the pixel buffer" : p->eng->direct == 2 ? "GPU copy into the pixel buffer" : "download + memcpy");
     pthread_mutex_unlock(&p->lock);
     return r;
@@ -566,9 +579,15 @@ static OSStatus DecodeFrame(VTVideoDecoderRef d, VTVideoDecoderFrame f, CMSample
                 int vcl = -1;
                 for (size_t o = 0; !p->av1 && o + 5 <= n && vcl < 0;) {
                     const size_t l = (size_t)tmp[o] << 24 | (size_t)tmp[o + 1] << 16 | (size_t)tmp[o + 2] << 8 | tmp[o + 3];
-                    const int ty = (tmp[o + 4] >> 1) & 0x3f;
-                    if (ty < 32)
-                        vcl = ty;
+                    if (p->h264) {
+                        const int ty = tmp[o + 4] & 0x1f;
+                        if (ty >= 1 && ty <= 5)
+                            vcl = ty;
+                    } else {
+                        const int ty = (tmp[o + 4] >> 1) & 0x3f;
+                        if (ty < 32)
+                            vcl = ty;
+                    }
                     o += 4 + l;
                 }
                 CFArrayRef at = CMSampleBufferGetSampleAttachmentsArray(sb, false);
@@ -875,7 +894,15 @@ __attribute__((visibility("default"))) OSStatus phxdec_register(void)
         CFRelease(ia);
         note("registered av01 -> %d", (int)r3);
     }
+    OSStatus r4 = 1;
+    if (access("/Library/GPUBundles/nvmtl/phxdec-noh264", F_OK) != 0) {
+        const void *vh[] = {CFSTR("com.phx.videodecoder.avc.vcn4"), nr, kCFBooleanTrue};
+        CFDictionaryRef ih = CFDictionaryCreate(NULL, k, vh, 3, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        r4 = VTRegisterVideoDecoderWithInfo('avc1', ih, PhxDecHEVC_CreateInstance);
+        CFRelease(ih);
+        note("registered avc1 -> %d", (int)r4);
+    }
     CFRelease(nr);
-    LOG("registered hvc1 -> %d, hev1 -> %d, av01 -> %d (1 = not enabled)", (int)r, (int)r2, (int)r3);
+    LOG("registered hvc1 -> %d, hev1 -> %d, av01 -> %d, avc1 -> %d (1 = not enabled)", (int)r, (int)r2, (int)r3, (int)r4);
     return r ? r : r2;
 }

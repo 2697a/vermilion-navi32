@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: 2697a <24308269+2697a@users.noreply.github.com>
+Date: Fri, 26 Dec 2026 00:25:00 +0800
+Subject: [PATCH] h264: emit every picture immediately when AV_CODEC_FLAG_LOW_DELAY is set
+
+Matches the HEVC low-delay patch in 0001 so VideoToolbox's synchronous
+DecodeFrame receives one decoded picture per sample in decode order while
+still computing has_b_frames for phxdec's temporal reorder queue.
+---
+diff --git a/libavcodec/h264_slice.c b/libavcodec/h264_slice.c
+index a66b75c..7b9639a 100644
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -1320,6 +1320,21 @@ static int h264_select_output_frame(H264Context *h)
+         h->avctx->has_b_frames = out_of_order;
+     }
+ 
++    /* PHX (hackintosh WP6): with AV_CODEC_FLAG_LOW_DELAY every picture is output as soon as it is decoded, in
++     * decode order, as a VideoToolbox decoder must emit one frame per sample before DecodeFrame returns. */
++    if (h->avctx->flags & AV_CODEC_FLAG_LOW_DELAY) {
++        h->frame_recovered |= cur->recovered;
++        cur->recovered |= h->frame_recovered & FRAME_RECOVERED_SEI;
++        if (cur->recovered) {
++            h->next_output_pic = cur;
++        } else if ((h->avctx->flags & AV_CODEC_FLAG_OUTPUT_CORRUPT) ||
++                   (h->avctx->flags2 & AV_CODEC_FLAG2_SHOW_ALL)) {
++            cur->f->flags |= AV_FRAME_FLAG_CORRUPT;
++            h->next_output_pic = cur;
++        }
++        return 0;
++    }
++
+     pics = 0;
+     while (h->delayed_pic[pics])
+         pics++;

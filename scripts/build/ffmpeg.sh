@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # ffmpeg.sh: the FFmpeg libraries the video decoder links (src/video-decoder): FFmpeg n7.1 (b08d7969) + patches/ffmpeg,
 # built as shared libavcodec_phx / libavutil_phx (LGPL-2.1-or-later, no GPL or nonfree parts), x86_64, with only
-# what the decoder uses: the hevc and av1 decoders, their parsers and the hevc_vulkan / av1_vulkan hwaccels.
+# what the decoder uses: the hevc, av1 and h264 decoders, their parsers and the hevc_vulkan / av1_vulkan / h264_vulkan hwaccels.
 # Install names are @loader_path/..., so the dylibs work from the folder they are copied into.
 #   FFMPEG_SRC   checkout dir (default deps/ffmpeg; cloned at n7.1 if missing)
 #   FFMPEG_PREFIX install prefix (default deps/ffmpeg-lib/prefix), what src/video-decoder/build.sh reads
@@ -23,14 +23,16 @@ if ! git -C "$SRC" diff --quiet; then
 else
   git -C "$SRC" apply "$ROOT"/patches/ffmpeg/*.patch
 fi
+X86ASM=""
+command -v nasm >/dev/null 2>&1 || command -v yasm >/dev/null 2>&1 || X86ASM="--disable-x86asm"
 cd "$SRC"
 ./configure --prefix="$PREFIX" --install-name-dir='@loader_path' --build-suffix=_phx \
   --arch=x86_64 --cc="xcrun clang -arch x86_64" --extra-cflags="-mmacosx-version-min=13.0 -I$VKH" \
-  --extra-ldflags="-mmacosx-version-min=13.0" \
+  --extra-ldflags="-mmacosx-version-min=13.0" $X86ASM \
   --enable-shared --disable-static --disable-programs --disable-doc --disable-autodetect \
   --disable-avformat --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample \
   --disable-network --disable-everything \
-  --enable-vulkan --enable-decoder=hevc,av1 --enable-parser=hevc,av1 --enable-hwaccel=hevc_vulkan,av1_vulkan
+  --enable-vulkan --enable-decoder=hevc,av1,h264 --enable-parser=hevc,av1,h264 --enable-hwaccel=hevc_vulkan,av1_vulkan,h264_vulkan
 make -j"$(sysctl -n hw.ncpu)"
 make install
 ls -l "$PREFIX/lib"/libavcodec_phx.61.dylib "$PREFIX/lib"/libavutil_phx.59.dylib

@@ -79,6 +79,35 @@
 				<integer>500</integer>
 			</dict>
 		</dict>
+		<dict>
+			<key>CMClassID</key>
+			<string>com.apple.videotoolbox.videodecoder</string>
+			<key>CMClassImplementationID</key>
+			<string>com.phx.videodecoder.avc.vcn.static</string>
+			<key>CMClassImplementationName</key>
+			<string>H.264 Decoder on VCN4 (RADV)</string>
+			<key>CMClassImplementationVersion</key>
+			<integer>1</integer>
+			<key>CMExecutableArchitectures</key>
+			<array>
+				<string>x86_64</string>
+			</array>
+			<key>CMFactoryFunction</key>
+			<string>PhxVideoDecoder_CreateInstance</string>
+			<key>CMManufacturer</key>
+			<string>nullarc</string>
+			<key>CMMatchingInfo</key>
+			<dict>
+				<key>VTCodecType</key>
+				<array>
+					<string>avc1</string>
+				</array>
+				<key>VTIsHardwareAccelerated</key>
+				<true/>
+				<key>VTRating</key>
+				<integer>500</integer>
+			</dict>
+		</dict>
 	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
