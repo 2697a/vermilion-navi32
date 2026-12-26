@@ -29,11 +29,12 @@
 
 本分支基于上游 `navi32-port` 分支（提交 `dd25c69`），共拆分为 4 层逻辑清晰的改动：
 
-### 2.1 内核扩展层：`VermilionBoot.kext`（`b173–b175`）
-- **`b173`**：`BoCreate` 支持按 BO 显式请求私有显存（GDDR6）或系统内存（GTT），`QueryInfo` 独立通告能力并在回退后回报真实落位。
-- **`b174`**：为 WindowServer 扫描输出所有者提供按 PID 隔离的私有纹理预算请求通道。
-- **`b175`**：将 `src/vermilion-boot/PhxWsPrivate.h` 中的 `WsBudget::limit` 从 `64 MiB` 提升至 **`512 MiB`**，保证 WindowServer 在 HiDPI 合成、切空间和缩放期间的渲染目标、flatten/capture 表面及直通 scanout 缓冲可常驻 GDDR6。
-- 配套主机侧单元测试：`tests/kext/bo_placement_test.cpp`（27/27）、`tests/kext/ws_private_test.cpp`（110/110）。
+### 2.1 内核扩展层：`VermilionBoot.kext` 与 `VermilionAccel.kext`
+- **`b173–b175`**：`BoCreate` 按 BO 显式请求私有显存（GDDR6）或系统内存（GTT）；为 WindowServer 提供按 PID 隔离的 **`512 MiB`** 私有纹理预算（`PhxWsPrivate.h`）。
+- **全进程 12 GiB 显存放置（`debug.phxbo_vram=2`）**：无需维护应用白名单，所有非 `WindowServer` 进程大于阈值（默认 `128 KiB`）的分配自动落入 12 GiB GDDR6 大池，支持 `debug.phxbo_vram_deny` 黑名单排除；实测未白名单 Metal 应用带宽从 `43.4 GB/s` 升至 **`228.0 GB/s`（5.25×）**；清零默认走 GPU CP DMA（`debug.phxbo_bar_cpuzero=0`，均值 `0.46 ms`，避开 macOS 下 BAR0 CPU UC 写入慢 44 倍的问题）。
+- **活动监视器 GPU 监控 + 免 `sudo` SMU 13.0.10 遥测**：`VermilionBoot` 新增 `PhxGpuStats.h` / `phx_stats.cpp` 与 `debug.phxsmu_metrics` 只读 sysctl；`VermilionAccel` 新增 `NMXAccelStatistics`（子类化 `IOAccelStatistics2`），实时发布 `Device Utilization %`、`vramUsedBytes`、`Core/Memory Clock`、`Temperature`、`Fan Speed`、`Total/Socket Power`、`VCN Utilization %` 并按 PID 同步 `NMX2DContext` 的 `accumulatedGPUTime`。
+- **Navi 32 GPU 故障保护页 + 自动恢复**：在 `PhxFaultDef.h`、`PhxRecover.h`、`phx_vm.cpp`、`phx_recover.cpp` 中补齐 GC 11.0.3 相对 GC 11.0.0 的寄存器偏移（`GCVM_L2_PROTECTION_FAULT_*` `+gGcL2Shift = +0x04`，`GCVM_INVALIDATE_ENG17_*` `+gGcVmShift = +0x10`，`SQ_CMD`/`GRBM_STATUS` 无偏移），实机验证 `debug.phxfaultdef=1` + `debug.phxrecover=1` 写回 `CNTL=0x1FFE`、Engine 17 刷新确认 `1 µs`。
+- 配套主机侧单元测试：`tests/kext/bo_placement_test.cpp`（43/43）、`tests/kext/ws_private_test.cpp`（110/110）、`tests/kext/gpu_stats_test.cpp`（29/29）、`tests/kext/faultdef_shift_test.cpp`（20/20）、`tests/mock/recover_test.sh`（47/47）。
 
 ### 2.2 Vulkan 驱动层：Mesa RADV Darwin 补丁（`0021–0023`）
 - `patches/mesa/0021-radv-darwin-private-heap.patch`：私有显存堆支持。
@@ -60,6 +61,14 @@
 - `NVMTL: ws defer catch-up`：切空间首帧合并后全程 `rd->fl p50 = 0.01 ms`，`timeout = 0`。
 - `NVMTL: WS VRAM pool`：`scrub_ok = 736, scrub_fail = 0`，`debug.phxbo_ws_stat` 分配数从 `2,307` 降至 `556`（下降 **76%**），`clears max` 从 `14.99 ms` 降至 `5.68 ms`（下降 **62%**）。
 - `debug.phxscan_race_stat` 三项硬件竞态计数全为 **`0`**。
+
+### 2.5 VCN 4.0 全套硬件编解码、应用级 GPU 统计与着色器翻译增强
+- **VCN 4.0 H.264 / HEVC / AV1 硬解 + 硬编**：`src/video-decoder/phxdec_hevc.c` 与 `vtbundle/` 补齐 H.264（`avc1`）解码、`patches/ffmpeg/` 新增低延迟输出与 Vulkan 1.4 头文件兼容补丁，`nvrm610.local.conf` 设置 `NVMTL_NVENCVT=1` 可开启全局 VideoToolbox 硬件编码。
+- **活动监视器按应用显示 `% GPU` / `GPU 时间`**：`NVMTLDevice.m` 在非 `WindowServer` 的 Metal 进程初始化时静默打开一个轻量 `NMX2DContext`（type 2），让 `NMXAccelStatistics` 自动把每进程 GPU 耗时同步至 macOS 活动监视器主列表（可通过 `NVMTL_NO_2DCTX=1` 关闭）。
+- **移植 `rn-air2spirv` 3 项着色器翻译修复**：
+  1. 嵌套结构体包装标量数组按向量读取（修复 DaVinci Resolve 显示着色器，`core_inst.rs` / `vector_store.rs`）；
+  2. 局部 32-bit 字聚合的动态字节读取（修复 iOS 模拟器 ASTC 等 `union { uint4 }` 着色器，`byte_view_access_chain.rs`）；
+  3. 含 `select` 分支的纹理 `phi` 节点（`opaque_image_select.rs`）。
 
 ---
 
@@ -114,6 +123,9 @@ sh scripts/build/plugin.sh --stage-bundle \
 # kext 侧测试
 c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/bo_placement_test.cpp -o /tmp/bo_placement_test && /tmp/bo_placement_test
 c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/ws_private_test.cpp -o /tmp/ws_private_test && /tmp/ws_private_test
+c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/gpu_stats_test.cpp -o /tmp/gpu_stats_test && /tmp/gpu_stats_test
+c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/faultdef_shift_test.cpp -o /tmp/faultdef_shift_test && /tmp/faultdef_shift_test
+bash tests/mock/recover_test.sh
 
 # Metal 插件侧测试
 for t in test_ws_admission test_ws_cache test_ws_reuse test_ws_defer_drain test_ws_imgpool_scrub; do
@@ -163,13 +175,20 @@ launchctl enable gui/$(id -u)/com.apple.appplaceholdersyncd
 
 ## 5. 上机验证与排查命令
 
-### 5.1 检查 kext 与扫描输出状态
+### 5.1 检查 kext、遥测、显存池与故障自恢复状态
 ```sh
 kmutil showloaded | grep -i vermilion
-sysctl debug.phxscan_layout debug.phxscan_race_stat
+sysctl -n debug.phxsmu_metrics
+sysctl debug.phxbo_vram debug.phxscan_layout debug.phxscan_race_stat
 sysctl debug.phxbo_ws_stat debug.phxbo_vram_stat
+sysctl -n debug.phxfaultdef_stat
+sysctl -n debug.phxrecover_stat
+ioreg -r -c NMXAccel -d 1 | grep -A20 PerformanceStatistics
 ```
 正常预期：
+- `debug.phxsmu_metrics` 无需 `sudo` 即可输出实时频率、功耗、温度、风扇转速与显存占用。
+- `debug.phxbo_vram` 为 `2`（全进程 12 GiB 显存放置）。
+- `debug.phxfaultdef_stat` 显示 `faultdef 1 ... CNTL 0x00001ffe ... flush ack timeouts 0`，`debug.phxrecover_stat` 显示 `recover 1 ms 2000 faultdef 1`。
 - `debug.phxscan_layout` 显示 `acquired 1`。
 - `debug.phxscan_race_stat` 显示 `earliest lag 0, accepted flips forgotten 0, on-screen slot reported reusable 0, latchfix 1`。
 - `debug.phxbo_ws_stat` 中 `limit_bytes=536870912`、`placed` 占比接近 100%。
@@ -197,6 +216,10 @@ sysctl debug.phxbo_ws_stat debug.phxbo_vram_stat
 - 关闭 WindowServer 私有显存纹理复用池：
   ```sh
   sudo touch /Library/GPUBundles/nvmtl/ws-vram-pool-off
+  ```
+- 关闭开机自动启用 GPU 故障保护页与自动恢复：
+  ```sh
+  sudo touch /Library/GPUBundles/nvmtl/faultrec-off
   ```
 
 ### 6.2 关于全屏空间切回时 Dock「往上顶一下」

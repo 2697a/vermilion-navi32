@@ -25,17 +25,22 @@
 
 | 层级 | 版本 / 范围 | 主要改动 |
 |---|---|---|
-| **Boot kext**（`src/vermilion-boot`） | `b173–b175` | `BoCreate` 按 BO 显式请求私有显存（GDDR6）/ 系统页；WindowServer 私有纹理 PID 隔离预算通道；`WsBudget::limit` 提升至 **`512 MiB`**（`PhxWsPrivate.h`） |
+| **Boot kext**（`src/vermilion-boot`） | `b173–b175+` | `BoCreate` 按 BO 显式请求私有显存（GDDR6）/ 系统页；WindowServer 私有纹理 PID 隔离预算提升至 **`512 MiB`**（`PhxWsPrivate.h`）；**全进程 12 GiB 显存放置**（`debug.phxbo_vram=2` + 黑名单 `debug.phxbo_vram_deny` + GPU CP DMA 清零）；**免 `sudo` SMU 13.0.10 遥测与 GPU 统计**（`PhxGpuStats.h` / `phx_stats.cpp` / `debug.phxsmu_metrics`）；**Navi 32 GPU 故障保护页与自动恢复**（修复 GC 11.0.3 `+gGcL2Shift (+0x04)` 与 `+gGcVmShift (+0x10)` 偏移） |
+| **Accel kext**（`src/vermilion-accel`） | `0.1+` | 新增 `NMXAccelStatistics`（子类化 Apple `IOAccelStatistics2`），向 `IORegistry` 实时发布 `PerformanceStatistics`（GPU 占用率、显存、核心/显存频率、温度、风扇、整卡功耗、VCN 占用）并按 PID 同步 `NMX2DContext` 的 `accumulatedGPUTime` / `lastSubmittedTime` |
 | **Mesa RADV 补丁**（`patches/mesa`） | `0021–0023` | 私有显存堆（`0021`）、RX 7700 XT 硬件档案（`0022`）、WindowServer 私有纹理分配接口（`0023`） |
 | **Metal 插件底座**（`src/metal-plugin`） | `Metal45R` | HiDPI `CoreDisplay Assembly` 显存平铺与跳过冗余 `33.2 MB` 主机回写；Single-submit **Direct-to-Slot** 扫描直通；异步 3 槽位 fence 等待；WindowServer 显存准入与复用 |
-| **图标冷渲染缓存**（`NVMTLLibraryLoad.m`） | `Metal46R` | 补齐 `addr1` 磁盘缓存、`nvmtl_air_text_flags` 与 `nvmtl_memo`，避免 Finder / 设置 / 启动台图标首次打开反复编译着色器 |
-| **Space 切换流畅度**（`NVMTLEventSync.m`, `nvmtl_scanout.c`） | `Metal47R–48R` | `nvmtl.execution` 提升至 `QOS_CLASS_USER_INTERACTIVE`；VBL 锚定 `NVCD_DEFER` catch-up 排水（100 Hz 下锚定 `VBL_{k+1} - 1.4 ms`）、轮询相位异常值过滤与代次化定时器取消；Release 版可见 `syslog` 遥测 |
-| **异步清零 WS 显存复用池**（`nvmtl_vk.c`） | `Metal49R–50R` | 修正未压缩格式 `bw=1, bh=1` 误过滤 Bug；升级为 `96 槽位 / 128 MiB` 的 `EMPTY -> CLEANING -> READY -> EVICT` 状态机，入池即 `nvmtl_bl_forget(view)`，后台串行队列 GPU 零清除并保留 `SHADER_READ_ONLY_OPTIMAL` 布局 |
+| **图标冷渲染与桌面流畅度**（`src/metal-plugin`） | `Metal46R–50R+` | `addr1` 磁盘缓存消除冷图标逐个渲染；`QOS_CLASS_USER_INTERACTIVE` + VBL 锚定 `NVCD_DEFER` catch-up 排水；`96 槽位 / 128 MiB` 异步 GPU 清零显存复用池；非 WindowServer 进程自动打开轻量 `NMX2DContext` 使活动监视器按应用显示实时 `% GPU` 与 `GPU 时间` |
+| **VCN 4.0 全套硬件编解码**（`src/video-decoder`, `patches/ffmpeg`） | — | 补全 **H.264 + HEVC + AV1** 全套 VCN 4.0 硬件解码（含 `0002` H.264 低延迟输出与 `0003` Vulkan 1.4 头文件兼容补丁）、`PhxVideoDecoder.bundle` VideoToolbox 系统插件及全局 VCN 4.0 硬件编码（`NVMTL_NVENCVT=1`） |
+| **着色器翻译器补丁**（`src/translator`） | — | 移植 `rn-air2spirv` 缺失的 3 项修复：嵌套结构体包装标量数组按向量读取（达芬奇显示着色器）、局部字聚合动态字节读（iOS 模拟器 / ASTC union）、纹理 `phi` 含 `select` 分支，均通过 `spirv-val` 校验 |
 | **配置与文档**（`docs/`） | — | 新增 [RX7700XT-GUIDE.md](docs/RX7700XT-GUIDE.md) 与 [nvrm610.local.conf.rx7700xt](docs/examples/nvrm610.local.conf.rx7700xt) |
 
-### RX 7700 XT 实测状态（macOS Tahoe `26.7.1`, 1440p @ 100 Hz HiDPI）
+### RX 7700 XT 实测状态（macOS Tahoe `26.7.3`, 1440p @ 100 Hz HiDPI）
 
 - **桌面与合成**：Metal 3 加速、WindowServer GPU 合成、Direct-to-Slot 扫描直通、`acquired 1`、硬件竞态计数全 `0`。
+- **全进程 12 GiB 显存（`mode=2`）**：普通未白名单 Metal 应用实测带宽由 **`43.4 GB/s` 提升至 `228.0 GB/s`（5.25×）**，分配+清零耗时由 `52.31 ms` 降至 `10.93 ms`（4.8×），GPU CP DMA 清零均值 `0.46 ms`，0 回退 / 0 泄漏。
+- **VCN 4.0 硬件编解码**：H.264 / HEVC / AV1 硬解与 VideoToolbox 硬编均可用。
+- **白苹果级活动监视器与遥测**：GPU 历史曲线与所有 Metal 应用的 `% GPU` / `GPU 时间` 均实时更新；普通用户可直接 `sysctl -n debug.phxsmu_metrics` 读取功耗/温度/频率/风扇（空载约 `socket 22 W / board 39 W`，`0 RPM`）。
+- **GPU 故障自恢复**：`debug.phxfaultdef=1` + `debug.phxrecover=1` 实机验证 `CNTL 0x00001ffe`、Engine 17 刷新确认 `1 µs`（0 超时），单个错误 Shader 越界不再拖死桌面。
 - **Space 切换（`Control + 左/右`）**：`ws defer catch-up` 首帧合并后全程 `rd->fl p50 = 0.01 ms`，无持续 `NVCD_DEFER` 锁死。
 - **显存复用池**：`scrub_ok = 736, scrub_fail = 0`；WindowServer 内核 BO 分配数下降 **76%**（`2,307 -> 556`），显存清零尖峰 `clears max` 下降 **62%**（`14.99 ms -> 5.68 ms`）。
 - **尚未支持 / 延续上游**：S3 睡眠与唤醒、GPU DP/HDMI 音频、多显示器完整扩展。
@@ -82,6 +87,9 @@ sh scripts/build/plugin.sh
 # 5. 运行主机侧单元测试（无需显卡）
 c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/bo_placement_test.cpp -o /tmp/bo_placement_test && /tmp/bo_placement_test
 c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/ws_private_test.cpp -o /tmp/ws_private_test && /tmp/ws_private_test
+c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/gpu_stats_test.cpp -o /tmp/gpu_stats_test && /tmp/gpu_stats_test
+c++ -std=c++17 -O2 -Isrc/vermilion-boot tests/kext/faultdef_shift_test.cpp -o /tmp/faultdef_shift_test && /tmp/faultdef_shift_test
+bash tests/mock/recover_test.sh
 for t in test_ws_admission test_ws_cache test_ws_reuse test_ws_defer_drain test_ws_imgpool_scrub; do
   cc -Wall -O2 -Isrc/metal-plugin "tests/plugin/${t}.c" -o "/tmp/${t}" && "/tmp/${t}"
 done

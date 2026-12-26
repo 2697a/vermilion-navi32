@@ -9,7 +9,10 @@
 NVMTL_FASTGATE=1
 NVMTL_ASYNC_SURFACE_IN=ws
 NVMTL_ASYNC_TEX_UPLOAD=ws
-# NVMTL_NVENCVT=YourAppName
+# 全局开启 VCN 4.0 VideoToolbox 硬件编码（如需仅针对单个应用可改为进程名）
+NVMTL_NVENCVT=1
+# 如需禁用活动监视器按应用 GPU 统计（自动打开轻量 NMX2DContext），可取消下面注释
+# NVMTL_NO_2DCTX=1
 
 # WindowServer 扫描输出与单提交直通 (Metal43R–Metal45R)
 NVMTL_WS_CAPTURE_GPU_OUT=1
