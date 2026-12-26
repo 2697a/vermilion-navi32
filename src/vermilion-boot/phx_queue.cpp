@@ -132,6 +132,8 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     q.fseq[q.tail & 63] = seq;
     q.fend[q.tail & 63] = q.wptr;
     q.fctx[q.tail & 63] = stamp ? static_cast<uint16_t>(handle - 1) : phxgputime::kNoCtx;
+    if (handle && handle <= kMaxCtx)
+        ctxLastSubAbs[handle - 1] = mach_absolute_time();
     if (stamp && trace) {   // b158: per-submission trace
         uint32_t dw = 0;
         for (uint32_t i = 0; i < n; i++)
@@ -143,6 +145,7 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     __asm__ __volatile__("" ::: "memory");
     q.fvmid[q.tail & 63] = static_cast<uint8_t>(vmid);   // b127: the VMID this entry ran in
     q.tail = q.tail + 1;
+    busyKick();   // GPU busy sampler runs while GFX/compute queues have work
     // BAR0 is write-combined: drain the WC buffers so the packets are in VRAM before the CP is told about them
     __asm__ __volatile__("sfence" ::: "memory");
     (void)*reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + q.ringOff);

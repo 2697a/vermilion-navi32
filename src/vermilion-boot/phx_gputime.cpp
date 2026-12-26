@@ -6,7 +6,7 @@
 // held each queue since debug.phxgpu_time_reset (or the switch), with its share of the wall time; 0 stamps nothing
 // (the default: the packets cost two end-of-pipe events per submission).
 
-static int gGpuTimeOn = 0;
+static int gGpuTimeOn = 1;
 
 static_assert(phxgputime::kAreaBytes <= PHX_GPUTIME_SIZE, "the timestamp slots fit their VRAM area");
 

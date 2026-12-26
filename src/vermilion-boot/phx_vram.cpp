@@ -10,11 +10,16 @@
 // No register write, SMU, PSP or DAL message: PM4 on the adopted queue, as gpuSubmit does.
 // debug.phxbo_vram=1 is refused until debug.phxbo_vram_selftest passed in this boot.
 
-static int gBoVram = 0;                 // 0 off, 1 the processes named in gBoVramProc
-static char gBoVramProc[128] = "";      // comma-separated process names (proc_selfname, at most 16 characters each)
+static int gBoVram = 0;                 // 0 off, 1 allow-list (gBoVramProc), 2 all non-WindowServer except gBoVramDeny
+static char gBoVramProc[128] = "";      // mode 1: comma-separated process allow-list (proc_selfname)
+static char gBoVramDeny[128] = "";      // mode 2: comma-separated process deny-list (proc_selfname)
+static int gBoVramMinKb = 128;          // mode 2: minimum BO size in KiB for VRAM placement (0 = no floor)
+static int gBoBarProcMb = 256;          // mode 2: per-client BAR0 CPU-visible VRAM cap in MiB (0 = pool total)
+static int gBoVramBarCpuZero = 0;       // 0 = GPU CP DMA clear (fast ~0.4 ms), 1 = optional WC CPU bzero for BAR0 BOs
 static int gBoVramSelftest = 0;         // last self-test: 0 never, 1 passed, < 0 the failing step
 static volatile SInt64 gVramClears, gVramClearBytes, gVramClearNs, gVramClearMaxNs, gVramClearFails, gVramFallbacks,
                        gVramNoSpace, gVramCpuMapRefused, gVramScanRefused, gVramLeaked;
+static volatile SInt64 gVramBarCpuClears, gVramBarCpuBytes, gVramBarCpuNs, gVramBarCpuMaxNs;
 static bool gVramClearBroken = false;   // a clear that did not finish: no VRAM BO until the next boot
 static bool vramClearStopped() { return __atomic_load_n(&gVramClearBroken, __ATOMIC_ACQUIRE); }
 static volatile SInt64 gVramVisBos = 0;   // b159: CPU-visible VRAM BOs handed out
@@ -220,6 +225,31 @@ IOReturn PhxBringup::vramClear(uint64_t off, uint64_t bytes) {
     return kIOReturnSuccess;
 }
 
+// Fast write-combined CPU zero for BAR0 CPU-visible BOs: avoids clearLock and GFX queue contention.
+IOReturn PhxBringup::vramBarClear(IOMemoryDescriptor *bar, uint64_t bytes) {
+    if (!bar || !bytes || !mmio || !fbAper)
+        return kIOReturnBadArgument;
+    const uint64_t t0 = phxNowNs();
+    IOMemoryMap *km = bar->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    if (!km)
+        return kIOReturnNoMemory;
+    uint8_t *p = reinterpret_cast<uint8_t *>(km->getVirtualAddress());
+    if (!p || km->getLength() < bytes) {
+        km->release();
+        return kIOReturnVMError;
+    }
+    bzero(p, bytes);
+    __asm__ __volatile__("sfence" ::: "memory");
+    hdpFlush();
+    km->release();
+    const uint64_t ns = phxNowNs() - t0;
+    OSIncrementAtomic64(&gVramBarCpuClears);
+    OSAddAtomic64(static_cast<SInt64>(bytes), &gVramBarCpuBytes);
+    OSAddAtomic64(static_cast<SInt64>(ns), &gVramBarCpuNs);
+    if (static_cast<SInt64>(ns) > gVramBarCpuMaxNs) gVramBarCpuMaxNs = static_cast<SInt64>(ns);
+    return kIOReturnSuccess;
+}
+
 // INDIRECT_BUFFER at VMID 0 + the RELEASE_MEM fence, exactly as gpuSubmit writes them (gfx_v11_0_ring_emit_ib_*,
 // gfx_v11_0_ring_emit_fence); VMID 0 is how amdgpu runs its own IBs (the ring IB test). ibMc: an MC address in VRAM.
 IOReturn PhxBringup::gpuSubmitKernelIb(GpuQueue &q, uint64_t ibMc, uint32_t ibDw, uint64_t *seqOut) {
@@ -364,48 +394,41 @@ int PhxBringup::vramStat(char *b, size_t cap) {
         IOLockUnlock(vramLock);
     }
     const uint64_t c = static_cast<uint64_t>(gVramClears);
+    const uint64_t bc = static_cast<uint64_t>(gVramBarCpuClears);
     return snprintf(b, cap,
-        "mode=%d procs=%s selftest=%d broken=%d\n"
+        "mode=%d procs=%s deny=%s min_kb=%d bar_cap_mb=%d bar_cpuzero=%d selftest=%d broken=%d\n"
         "pool [%llu, %llu) MiB: used %llu MiB (peak %llu), free %llu MiB, largest %llu MiB, %u extents; allocs %llu frees %llu "
         "fails %llu lost %llu KiB\n"
         "clears %llu, %llu MiB, avg %llu us, max %llu us, failed %lld; fallbacks to system memory %lld (no space %lld); "
         "refused: CPU map %lld, scanout %lld; leaked ranges %lld\n"
         "CPU-visible pool (BAR0 %llu MiB) [%llu, %llu) MiB: used %llu MiB (peak %llu), allocs %llu frees %llu fails %llu, "
-        "held by CPU maps %llu; BOs handed out %lld",
-        gBoVram, gBoVramProc[0] ? gBoVramProc : "-", gBoVramSelftest, vramClearStopped() ? 1 : 0,
+        "held by CPU maps %llu; BOs handed out %lld; bar_cpuclears %llu (%llu MiB, avg %llu us, max %llu us)",
+        gBoVram, gBoVramProc[0] ? gBoVramProc : "-", gBoVramDeny[0] ? gBoVramDeny : "-",
+        gBoVramMinKb, gBoBarProcMb, gBoVramBarCpuZero, gBoVramSelftest, vramClearStopped() ? 1 : 0,
         base >> 20, end >> 20, used >> 20, peak >> 20, fr >> 20, big >> 20, ext, allocs, frees, fails, lost >> 10,
         c, static_cast<uint64_t>(gVramClearBytes) >> 20, c ? static_cast<uint64_t>(gVramClearNs) / c / 1000 : 0,
         static_cast<uint64_t>(gVramClearMaxNs) / 1000, (long long)gVramClearFails, (long long)gVramFallbacks,
         (long long)gVramNoSpace, (long long)gVramCpuMapRefused, (long long)gVramScanRefused, (long long)gVramLeaked,
         fbBarLen >> 20, visBase >> 20, visEnd >> 20, visUsed >> 20, visPeak >> 20, visAllocs, visFrees, visFails, visHeld,
-        (long long)gVramVisBos);
+        (long long)gVramVisBos, bc, static_cast<uint64_t>(gVramBarCpuBytes) >> 20,
+        bc ? static_cast<uint64_t>(gVramBarCpuNs) / bc / 1000 : 0,
+        static_cast<uint64_t>(gVramBarCpuMaxNs) / 1000);
 }
 
-// Is the calling process one of debug.phxbo_vram_proc, with VRAM BOs on?
+// Is the calling process admitted for VRAM BO placement (mode 1 allow-list or mode 2 all-except-deny)?
 static bool phxBoVramProcOn() {
-    if (gBoVram != 1 || gBoVramSelftest != 1 || vramClearStopped() || !gBoVramProc[0])
+    if ((gBoVram != 1 && gBoVram != 2) || gBoVramSelftest != 1 || vramClearStopped())
         return false;
     char me[32] = {0};
     proc_selfname(me, sizeof me);
-    const size_t ml = strlen(me);
-    // The compositor cannot opt into legacy BO placement, including the BAR path.
-    if (!ml || !strcmp(me, "WindowServer"))
-        return false;
-    for (const char *p = gBoVramProc; *p;) {
-        const char *e = p;
-        while (*e && *e != ',') e++;
-        if (static_cast<size_t>(e - p) == ml && !strncmp(p, me, ml))
-            return true;
-        p = *e ? e + 1 : e;
-    }
-    return false;
+    return phxvram::allowProc(gBoVram, gBoVramProc, gBoVramDeny, me);
 }
 
 // b174. A privileged controller pins this boot's WindowServer PID. The PID
 // alone grants nothing. Prove the task and active scan owner again at commit.
 static phxvram::WsBudget gWsPrivate{};
 static bool wsPoolReady() {
-    return gBoVram == 1 && gBoVramSelftest == 1 && !vramClearStopped();
+    return (gBoVram == 1 || gBoVram == 2) && gBoVramSelftest == 1 && !vramClearStopped();
 }
 static int phxWsPidSysctl SYSCTL_HANDLER_ARGS {
     int pid = static_cast<int>(gWsPrivate.pid());
@@ -438,18 +461,26 @@ static int phxBoVramSysctl SYSCTL_HANDLER_ARGS {
     const int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr)
         return err;
-    if (v != 0 && v != 1)
+    if (v != 0 && v != 1 && v != 2)
         return EINVAL;
-    if (v == 1 && (gBoVramSelftest != 1 || vramClearStopped()))
+    if (v != 0 && (gBoVramSelftest != 1 || vramClearStopped()))
         return EPERM;   // debug.phxbo_vram_selftest first, in this boot
     if (!v) gWsPrivate.configure(0);
     gBoVram = v;
     return 0;
 }
 SYSCTL_PROC(_debug, OID_AUTO, phxbo_vram, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxBoVramSysctl, "I",
-            "b156: 1 = VRAM-backed BOs (NO_CPU_ACCESS) for the processes in debug.phxbo_vram_proc; needs the self-test");
+            "b156+: 0 = off, 1 = allow-list (phxbo_vram_proc), 2 = all non-WindowServer except phxbo_vram_deny");
 SYSCTL_STRING(_debug, OID_AUTO, phxbo_vram_proc, CTLFLAG_RW | CTLFLAG_LOCKED, gBoVramProc, sizeof gBoVramProc,
               "b156: comma-separated process names that get VRAM-backed BOs while debug.phxbo_vram=1");
+SYSCTL_STRING(_debug, OID_AUTO, phxbo_vram_deny, CTLFLAG_RW | CTLFLAG_LOCKED, gBoVramDeny, sizeof gBoVramDeny,
+              "mode 2: comma-separated process names excluded from all-process VRAM placement");
+SYSCTL_INT(_debug, OID_AUTO, phxbo_vram_min_kb, CTLFLAG_RW | CTLFLAG_LOCKED, &gBoVramMinKb, 0,
+           "mode 2: minimum BO size in KiB for VRAM placement (0 = no floor)");
+SYSCTL_INT(_debug, OID_AUTO, phxbo_bar_proc_mb, CTLFLAG_RW | CTLFLAG_LOCKED, &gBoBarProcMb, 0,
+           "mode 2: per-client BAR0 CPU-visible VRAM cap in MiB (0 = pool total)");
+SYSCTL_INT(_debug, OID_AUTO, phxbo_bar_cpuzero, CTLFLAG_RW | CTLFLAG_LOCKED, &gBoVramBarCpuZero, 0,
+           "1 = zero BAR0 CPU-visible BOs via write-combined CPU bzero (no GFX queue lock), 0 = GPU CP DMA clear");
 static int phxBoVramSelftestSysctl SYSCTL_HANDLER_ARGS {
     int v = gBoVramSelftest;
     const int err = sysctl_handle_int(oidp, &v, 0, req);
@@ -465,9 +496,10 @@ static int phxBoVramSelftestSysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug, OID_AUTO, phxbo_vram_selftest, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             phxBoVramSelftestSysctl, "I", "b156: write 1 to run the VRAM clear self-test; reads 1 passed, <0 the failing step, 0 never run");
 static int phxBoVramStatSysctl SYSCTL_HANDLER_ARGS {
-    char b[768];
+    char b[1024];
     const int len = gPhx ? gPhx->vramStat(b, sizeof b) : snprintf(b, sizeof b, "no PhxBringup");
-    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+    const size_t out = len < 0 ? 0 : (static_cast<size_t>(len) >= sizeof b ? sizeof b - 1 : static_cast<size_t>(len));
+    return SYSCTL_OUT(req, b, out + 1);
 }
 SYSCTL_PROC(_debug, OID_AUTO, phxbo_vram_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxBoVramStatSysctl,
             "A", "b156: VRAM BO pool, clears and fallbacks");

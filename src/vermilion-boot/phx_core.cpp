@@ -92,6 +92,8 @@ bool PhxBringup::start(IOService *provider) {
     setProperty("phx-scanfmt-fn", kOSBooleanTrue);   // b149: PhxAMDFB's CPU copy may call "phxScanFmt" (10-bit HDR)
     setProperty("phx-vrr-fn", kOSBooleanTrue);   // b144: PhxAMDFB head 0 may call "phxVrrSet" (System Settings' Variable)   // b101: PhxAMDFB head 0 may call "phxPipe0SetMode" (PhxSwitchABI.h; needs debug.phxpipe0_enable=1)
     setProperty("phx-cursor-fn", kOSBooleanTrue);   // b163: PhxAMDFB head 0 may call "phxCursorImage" / "phxCursorState" (opt-in)
+    busyCall = thread_call_allocate_with_options(phxBusyTick, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+    setProperty("phx-gpu-stats-fn", kOSBooleanTrue);   // VermilionAccel NMXAccelStatistics calls "phxGpuStats" / "phxGpuPidTime"
     setProperty("phx-stage", "E3");
     setProperty("phx-debug", debug);
     setProperty("phx-fb-aper-phys", fbAperPhys, 64);
@@ -103,6 +105,7 @@ bool PhxBringup::start(IOService *provider) {
 }
 
 void PhxBringup::stop(IOService *provider) {
+    busyStop();         // GPU busy sampler (reads queue fences)
     phxHotplugStop();   // b102: the hot-plug poll first (it reads MMIO and calls PhxAccel)
     phxDpWatchStop();   // b120: the DP stream watcher (it reads MMIO)
     cursorStop();       // b163: disable HUBP0 cursor plane if armed and release lock
@@ -123,11 +126,18 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush); sysctl_unregister_oid(&sysctl__debug_phxwait_spin_us); sysctl_unregister_oid(&sysctl__debug_phxbo_zero); sysctl_unregister_oid(&sysctl__debug_phxgva); sysctl_unregister_oid(&sysctl__debug_phxih); sysctl_unregister_oid(&sysctl__debug_phxih_stat); sysctl_unregister_oid(&sysctl__debug_phxeopirq); sysctl_unregister_oid(&sysctl__debug_phxih_vram); sysctl_unregister_oid(&sysctl__debug_phxirq); sysctl_unregister_oid(&sysctl__debug_phxirq_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq); sysctl_unregister_oid(&sysctl__debug_phxwait_stat); sysctl_unregister_oid(&sysctl__debug_phxwait_lat); sysctl_unregister_oid(&sysctl__debug_phxwait_irq_dl_us); sysctl_unregister_oid(&sysctl__debug_phxvcn); sysctl_unregister_oid(&sysctl__debug_phxvcn_stat); sysctl_unregister_oid(&sysctl__debug_phxmmvm); sysctl_unregister_oid(&sysctl__debug_phxmmvm_stat); sysctl_unregister_oid(&sysctl__debug_phxfaultdef); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_fill); sysctl_unregister_oid(&sysctl__debug_phxfaultdef_stat); sysctl_unregister_oid(&sysctl__debug_phxrecover); sysctl_unregister_oid(&sysctl__debug_phxrecover_ms); sysctl_unregister_oid(&sysctl__debug_phxrecover_stat); sysctl_unregister_oid(&sysctl__debug_phxbo_stats); sysctl_unregister_oid(&sysctl__debug_phxwait_step_us); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped); sysctl_unregister_oid(&sysctl__debug_phxwait_scoped_stat); sysctl_unregister_oid(&sysctl__debug_phxscan_latchfix); sysctl_unregister_oid(&sysctl__debug_phxscan_race_stat); sysctl_unregister_oid(&sysctl__debug_phxdal_dead); sysctl_unregister_oid(&sysctl__debug_phxdal_stat);
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_unregister_oid(&sysctl__debug_phxbo_vram); sysctl_unregister_oid(&sysctl__debug_phxbo_vram_proc);   // b156
+        sysctl_unregister_oid(&sysctl__debug_phxbo_vram_deny);
+        sysctl_unregister_oid(&sysctl__debug_phxbo_vram_min_kb);
+        sysctl_unregister_oid(&sysctl__debug_phxbo_bar_proc_mb);
+        sysctl_unregister_oid(&sysctl__debug_phxbo_bar_cpuzero);
         sysctl_unregister_oid(&sysctl__debug_phxbo_ws_pid);
         sysctl_unregister_oid(&sysctl__debug_phxbo_ws_stat);
         sysctl_unregister_oid(&sysctl__debug_phxbo_vram_selftest); sysctl_unregister_oid(&sysctl__debug_phxbo_vram_stat);
         sysctl_unregister_oid(&sysctl__debug_phxgpu_time_on); sysctl_unregister_oid(&sysctl__debug_phxgpu_time_reset);   // b157
         sysctl_unregister_oid(&sysctl__debug_phxgpu_time);
+        sysctl_unregister_oid(&sysctl__debug_phxgpu_busy_us);
+        sysctl_unregister_oid(&sysctl__debug_phxsmu_poll);
+        sysctl_unregister_oid(&sysctl__debug_phxsmu_metrics);
         sysctl_unregister_oid(&sysctl__debug_phxgpu_trace); sysctl_unregister_oid(&sysctl__debug_phxgpu_trace_dump);   // b158
         if (trace) { IOFree(trace, kTraceBytes); trace = nullptr; }
         sysctl_unregister_oid(&sysctl__debug_phxvm);

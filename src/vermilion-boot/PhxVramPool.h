@@ -16,7 +16,7 @@
 namespace phxvram {
 
 constexpr uint64_t kGranule = 64ull << 10, kFragment = 2ull << 20;
-constexpr uint32_t kMaxExtents = 2048;
+constexpr uint32_t kMaxExtents = 4096;
 
 struct Extent { uint64_t off, end; };
 

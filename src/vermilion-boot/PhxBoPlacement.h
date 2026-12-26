@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // BoCreate placement decisions shared by the kext and the hardware-free tests.
 #pragma once
+#include <stddef.h>
 #include "PhxNativeABI.h"
 
 namespace phxvram {
@@ -39,6 +40,51 @@ inline uint32_t placementBits(uint64_t flags, uint32_t bits, uint64_t vram, bool
     if (!(flags & (PHXN_BO_FORCE_SYSTEM | PHXN_BO_PREFER_PRIVATE_VRAM)))
         return bits;
     return bits | PHXN_PLACED_POLICY_ACK | (vram && !visVram ? PHXN_PLACED_PRIVATE_VRAM : 0u);
+}
+
+// Comma-separated process name matcher (trims spaces around commas, preserves internal spaces).
+inline bool procInList(const char *list, const char *name) {
+    if (!list || !list[0] || !name || !name[0])
+        return false;
+    size_t ml = 0;
+    while (name[ml]) ml++;
+    for (const char *p = list; *p;) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char *e = p;
+        while (*e && *e != ',') e++;
+        const char *t = e;
+        while (t > p && (t[-1] == ' ' || t[-1] == '\t')) t--;
+        const size_t len = static_cast<size_t>(t - p);
+        if (len == ml) {
+            bool eq = true;
+            for (size_t i = 0; i < ml; i++) {
+                if (p[i] != name[i]) { eq = false; break; }
+            }
+            if (eq) return true;
+        }
+        p = *e ? e + 1 : e;
+    }
+    return false;
+}
+
+// mode 0: off
+// mode 1: allow only processes in allowList (WindowServer always excluded)
+// mode 2: allow all processes except WindowServer and any process in denyList
+inline bool allowProc(int mode, const char *allowList, const char *denyList, const char *name) {
+    if (!name || !name[0])
+        return false;
+    static constexpr char kWs[] = "WindowServer";
+    bool isWs = true;
+    for (size_t i = 0; i < sizeof(kWs); i++) {
+        if (name[i] != kWs[i]) { isWs = false; break; }
+    }
+    if (isWs)
+        return false;
+    if (mode == 1)
+        return procInList(allowList, name);
+    if (mode == 2)
+        return !procInList(denyList, name);
+    return false;
 }
 
 } // namespace phxvram

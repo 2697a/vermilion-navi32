@@ -42,6 +42,7 @@
 #include "PhxWsPrivate.h"
 #include "PhxCpDma.h"
 #include "PhxGpuTime.h"   // b157: GPU time per context (phx_gputime.cpp)
+#include "PhxGpuStats.h"  // GPU busy sampler, SMU 13.0.10 telemetry, per-PID GPU time (phx_stats.cpp)
 #include "PhxScanLayout.h"   // b126: GPU-present slot layout by frame size (phx_scan.cpp)
 #include "PhxDdc.h"
 #include "PhxEdid.h"
@@ -94,6 +95,7 @@ static void phxC3LatchPowerOn(uint32_t gpioA);   // b113, phx_pipe2.cpp: called 
 #include "phx_sysctl.cpp"
 #include "phx_gputime.cpp"   // b157: GPU time per context; before phx_vram.cpp and phx_queue.cpp, which retire through it
 #include "phx_vram.cpp"   // b156: before phx_core.cpp, which unregisters its sysctls
+#include "phx_stats.cpp"  // GPU busy sampler, SMU 13.0.10 metrics, per-PID GPU time
 #include "phx_core.cpp"
 #include "phx_vm.cpp"
 #include "phx_recover.cpp"   // b127: after phx_vm.cpp (gpuLock, gpuRetired, gpuRetiredMask)

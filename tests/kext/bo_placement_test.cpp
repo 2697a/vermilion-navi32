@@ -49,6 +49,26 @@ int main() {
     CHECK(placementBits(system | noCpu, hi, 0, false) == 14);
     CHECK(placementBits(system | cpu, visible, 0, false) == 11);
     CHECK(placementBits(prefer | noCpu, visible, off, true) == 11);
+
+    // Process admission modes: 0 off, 1 allow-list, 2 allow-all except deny-list; WindowServer always excluded.
+    using phxvram::allowProc;
+    CHECK(!allowProc(0, "WeChat", "", "WeChat"));
+    CHECK(allowProc(1, "WeChat,Antigravity Helper,Xcode", "", "WeChat"));
+    CHECK(allowProc(1, "WeChat,Antigravity Helper,Xcode", "", "Antigravity Helper"));
+    CHECK(allowProc(1, "WeChat, Antigravity Helper , Xcode", "", "Antigravity Helper"));
+    CHECK(!allowProc(1, "WeChat,Antigravity Helper", "", "CrossDesk"));
+    CHECK(!allowProc(1, "WindowServer,WeChat", "", "WindowServer"));
+    CHECK(!allowProc(1, "", "", "WeChat"));
+    CHECK(allowProc(2, "WeChat", "", "CrossDesk"));
+    CHECK(allowProc(2, "WeChat", "", "WeChat"));
+    CHECK(allowProc(2, "WeChat", "", "Google Chrome Helper (GPU)"));
+    CHECK(!allowProc(2, "WeChat", "", "WindowServer"));
+    CHECK(!allowProc(2, "WeChat", "BadApp,Other App", "BadApp"));
+    CHECK(!allowProc(2, "WeChat", "BadApp, Other App ", "Other App"));
+    CHECK(allowProc(2, "WeChat", "BadApp,Other App", "GoodApp"));
+    CHECK(!allowProc(2, "", "", ""));
+    CHECK(!allowProc(3, "", "", "WeChat"));
+
     std::printf("bo_placement_test: %d/%d passed\n", checks - fails, checks);
     return fails ? 1 : 0;
 }

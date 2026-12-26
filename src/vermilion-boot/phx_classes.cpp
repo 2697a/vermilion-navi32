@@ -54,8 +54,17 @@ public:
     bool vramPoolFree(uint64_t off, uint64_t bytes);
     IOReturn vramFill(uint64_t off, uint64_t bytes, uint32_t value, uint64_t *ns);
     IOReturn vramClear(uint64_t off, uint64_t bytes);           // zeros, counted in debug.phxbo_vram_stat
+    IOReturn vramBarClear(IOMemoryDescriptor *bar, uint64_t bytes); // write-combined CPU zero for BAR0 BOs
     int vramSelftest();
     int vramStat(char *b, size_t cap);
+    // GPU busy sampler, SMU 13.0.10 cached telemetry, and per-PID GPU time (phx_stats.cpp)
+    void busyKick();
+    void busyTick();
+    void busyStop();
+    bool busyNow() const;
+    void smuMetricsRefresh(uint64_t nowNs);
+    void gpuStats(phx_gpu_stats *s);
+    void gpuPidTime(phx_gpu_pid_time *pt);
     // b159: CPU-visible VRAM BOs inside the BAR0 window (phx_vram.cpp): [kVisPoolBase, BAR0 end) when BAR0 is bigger
     // than the fixed layout (EFI stage vermilion-trust-bar1g: 1 GiB)
     uint64_t vramVisAlloc(uint64_t bytes);                      // a VRAM offset inside BAR0, 0 = none
@@ -206,7 +215,16 @@ private:
     uint8_t lost[kMaxCtx]{};
     // b157: GPU time per queue and context since the last reset (index kMaxCtx: the context was closed and reused)
     uint64_t ctxGpuTicks[3][kMaxCtx + 1]{}, ctxGpuSubs[3][kMaxCtx + 1]{};
+    uint64_t ctxLastSubAbs[kMaxCtx]{};
     uint64_t gpuTimeResetAbs{0}, gpuTimeLost{0};
+    // GPU busy sampler & cached SMU 13.0.10 telemetry (phx_stats.cpp)
+    thread_call_t busyCall{nullptr};
+    volatile UInt32 busyArmed{0}, busyStopping{0};
+    uint64_t busyNextAbs{0};
+    phxbusy::Sampler busySampler{};
+    phx_gpu_stats smuCache{};
+    uint64_t smuCacheNs{0};
+    volatile UInt32 smuRefreshing{0};
     struct TraceRec { uint64_t sub, start, end; uint32_t dw; uint16_t ctx; uint8_t q, nib; };   // b158
     static constexpr uint32_t kTraceN = 4096;
     static constexpr size_t kTraceBytes = sizeof(TraceRec) * kTraceN;
@@ -224,6 +242,7 @@ public:
                     ctxGpuTicks[qi][kMaxCtx] += ctxGpuTicks[qi][handle - 1]; ctxGpuTicks[qi][handle - 1] = 0;
                     ctxGpuSubs[qi][kMaxCtx] += ctxGpuSubs[qi][handle - 1]; ctxGpuSubs[qi][handle - 1] = 0;
                 }
+                ctxLastSubAbs[handle - 1] = 0;
                 IOLockUnlock(gpuLock);
             }
             ctxPid[handle - 1] = pid; strlcpy(ctxName[handle - 1], name, sizeof ctxName[0]); } }

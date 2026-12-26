@@ -59,6 +59,20 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *functionName, bool wai
         return cursorImage(static_cast<const phx_cursor_image *>(param1));
     if (functionName && functionName->isEqualTo("phxCursorState"))
         return cursorState(static_cast<const phx_cursor_state *>(param1));
+    if (functionName && functionName->isEqualTo(PHX_GPU_STATS_FN)) {
+        auto *st = static_cast<phx_gpu_stats *>(param1);
+        if (!st || st->version != PHX_GPU_STATS_VERSION || st->size != sizeof(*st))
+            return kIOReturnBadArgument;
+        gpuStats(st);
+        return kIOReturnSuccess;
+    }
+    if (functionName && functionName->isEqualTo(PHX_GPU_PID_TIME_FN)) {
+        auto *pt = static_cast<phx_gpu_pid_time *>(param1);
+        if (!pt || pt->version != PHX_GPU_PID_TIME_VERSION || pt->size != sizeof(*pt))
+            return kIOReturnBadArgument;
+        gpuPidTime(pt);
+        return kIOReturnSuccess;
+    }
     if (functionName && functionName->isEqualTo("phxEdidRead")) {
         const uint32_t req = param4 ? *static_cast<uint32_t *>(param4) : 0u;
         // b80: the source follows the connector the GOP lit on pipe 0 (phxddc::scanoutSource) unless debug.phxedid_auto=0
@@ -128,6 +142,10 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxbo_stats);
         sysctl_register_oid(&sysctl__debug_phxbo_vram);            // b156
         sysctl_register_oid(&sysctl__debug_phxbo_vram_proc);
+        sysctl_register_oid(&sysctl__debug_phxbo_vram_deny);
+        sysctl_register_oid(&sysctl__debug_phxbo_vram_min_kb);
+        sysctl_register_oid(&sysctl__debug_phxbo_bar_proc_mb);
+        sysctl_register_oid(&sysctl__debug_phxbo_bar_cpuzero);
         sysctl_register_oid(&sysctl__debug_phxbo_vram_selftest);
         sysctl_register_oid(&sysctl__debug_phxbo_vram_stat);
         sysctl_register_oid(&sysctl__debug_phxbo_ws_pid);
@@ -135,6 +153,9 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxgpu_time_on);        // b157
         sysctl_register_oid(&sysctl__debug_phxgpu_time_reset);
         sysctl_register_oid(&sysctl__debug_phxgpu_time);
+        sysctl_register_oid(&sysctl__debug_phxgpu_busy_us);
+        sysctl_register_oid(&sysctl__debug_phxsmu_poll);
+        sysctl_register_oid(&sysctl__debug_phxsmu_metrics);
         sysctl_register_oid(&sysctl__debug_phxgpu_trace);          // b158
         sysctl_register_oid(&sysctl__debug_phxgpu_trace_dump);
         sysctl_register_oid(&sysctl__debug_phxwait_step_us);
@@ -486,7 +507,11 @@ IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     inf.ring_size_dw = 4096;
     inf.max_ibs = PHXN_MAX_IBS;
     // b159: an opted-in process sees the CPU-visible VRAM pool when it is bigger than the old 256 MiB budget
-    const uint64_t visPool = phxBoVramProcOn() ? owner->vramVisTotal() : 0;
+    uint64_t visPool = phxBoVramProcOn() ? owner->vramVisTotal() : 0;
+    if (gBoVram == 2 && gBoBarProcMb > 0) {
+        const uint64_t procCap = static_cast<uint64_t>(gBoBarProcMb) << 20;
+        if (procCap < visPool) visPool = procCap;
+    }
     const uint64_t visTotal = visPool > kVisTotal ? visPool : kVisTotal;
     inf.vram_vis_total = visTotal;
     inf.vram_vis_free = visTotal > visUsed ? visTotal - visUsed : 0;
@@ -556,9 +581,12 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
         return kIOReturnUnsupported;
 
     const bool scoped = (f & PHXN_BO_WS_TEXTURE) != 0;
+    const bool procAllowed = !wsEntitled && (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) && !(f & PHXN_BO_FORCE_SYSTEM) &&
+                             phxBoVramProcOn();
+    const bool sizeOk = gBoVram != 2 || gBoVramMinKb <= 0 ||
+                        size >= (static_cast<uint64_t>(gBoVramMinKb) << 10);
     // Tagged requests never inherit the legacy list. Ordinary WS BOs stay on system pages.
-    const bool admitted = scoped ? wsCaller() :
-        (!wsEntitled && (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) && !(f & PHXN_BO_FORCE_SYSTEM) && phxBoVramProcOn());
+    const bool admitted = scoped ? wsCaller() : (procAllowed && sizeOk);
     auto route = phxvram::routeBo(d, f, admitted, size, kHiTotal - hiUsed);
     if (route == phxvram::BoRoute::Invalid)
         return kIOReturnBadArgument;
@@ -607,9 +635,14 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
         OSIncrementAtomic64(&gVramFallbacks);
     }
     // b159: real CPU-visible VRAM inside the BAR0 window (1 GiB with the vermilion-trust-bar1g stage) for an opted-in
-    // process's VRAM BO the CPU may map: cleared on the GPU, CPU-mapped write-combined through BAR0, and the kernel's
-    // own view (fence writes, IB checks) is its BAR0 address. Any failure: system memory as before.
-    if (route == phxvram::BoRoute::Bar && visUsed + size <= owner->vramVisTotal()) {
+    // process's VRAM BO the CPU may map: cleared via WC CPU bzero (or GPU fallback), CPU-mapped write-combined through
+    // BAR0, and the kernel's own view (fence writes, IB checks) is its BAR0 address. Any failure: system memory.
+    uint64_t barCap = owner->vramVisTotal();
+    if (gBoVram == 2 && gBoBarProcMb > 0) {
+        const uint64_t procCap = static_cast<uint64_t>(gBoBarProcMb) << 20;
+        if (procCap < barCap) barCap = procCap;
+    }
+    if (route == phxvram::BoRoute::Bar && visUsed + size <= barCap) {
         uint32_t hv = 1;
         while (hv < PHXN_MAX_BOS && bos[hv].md)
             hv++;
@@ -617,16 +650,32 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
         if (off) {
             IOMemoryDescriptor *bar = nullptr;
             uint8_t *kv = owner->barKva(off);
-            if (!kv || !owner->barKva(off + size - 1) || owner->vramClear(off, size) != kIOReturnSuccess) {
-                OSIncrementAtomic64(&gVramLeaked);   // a failed clear may still be running: never handed out again
+            if (!kv || !owner->barKva(off + size - 1)) {
+                owner->vramVisRelease(nullptr, off, size);
             } else if ((bar = IOMemoryDescriptor::withPhysicalAddress(owner->barPhys() + off, size, kIODirectionInOut))) {
-                visUsed += size;
-                OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[0]);
-                bos[hv] = Bo{bar, size, 4, PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED, kv, false};
-                bos[hv].vram = off;
-                bos[hv].visVram = true;
-                OSIncrementAtomic64(&gVramVisBos);
-                return reply(hv);
+                bool cleared = false;
+                bool gpuClearFailed = false;
+                if (gBoVramBarCpuZero && owner->vramBarClear(bar, size) == kIOReturnSuccess) {
+                    cleared = true;
+                } else if (owner->vramClear(off, size) == kIOReturnSuccess) {
+                    cleared = true;
+                } else {
+                    gpuClearFailed = true;
+                }
+                if (cleared) {
+                    visUsed += size;
+                    OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[0]);
+                    bos[hv] = Bo{bar, size, 4, PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED, kv, false};
+                    bos[hv].vram = off;
+                    bos[hv].visVram = true;
+                    OSIncrementAtomic64(&gVramVisBos);
+                    return reply(hv);
+                }
+                bar->release();
+                if (gpuClearFailed)
+                    OSIncrementAtomic64(&gVramLeaked);   // a failed GPU clear may still be running: never handed out again
+                else
+                    owner->vramVisRelease(nullptr, off, size);
             } else {
                 owner->vramVisRelease(nullptr, off, size);
             }
