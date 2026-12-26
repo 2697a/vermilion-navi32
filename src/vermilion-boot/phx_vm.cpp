@@ -433,8 +433,8 @@ struct PhxFdEnv {
     const PhxBringup *p;
     uint32_t (PhxBringup::*r)(uint32_t) const;
     void (PhxBringup::*w)(uint32_t, uint32_t) const;
-    uint32_t rd(uint32_t reg) { return (p->*r)(reg); }
-    void wr(uint32_t reg, uint32_t v) { (p->*w)(reg, v); }
+    uint32_t rd(uint32_t reg) { return (p->*r)(phxfd::regAddr(reg, gGcL2Shift, gGcVmShift)); }
+    void wr(uint32_t reg, uint32_t v) { (p->*w)(phxfd::regAddr(reg, gGcL2Shift, gGcVmShift), v); }
     void delayUs(uint32_t us) { IODelay(us); }
 };
 
@@ -520,7 +520,8 @@ int PhxBringup::faultDefCtl(int v) {
     IOLockUnlock(gpuLock);
     if (drop) { drop->complete(); drop->release(); }
     if (fresh) { fresh->complete(); fresh->release(); }
-    IOLog("PhxBringup: faultdef %d -> %s (CNTL 0x%08x, page 0x%llx)\n", v, phxfd::resultName(r), rreg(phxfd::kRegCntl), gFdPa);
+    IOLog("PhxBringup: faultdef %d -> %s (CNTL 0x%08x, page 0x%llx)\n", v, phxfd::resultName(r),
+          rreg(phxfd::regAddr(phxfd::kRegCntl, gGcL2Shift, gGcVmShift)), gFdPa);
     return r == phxfd::kOk ? 0 : r == phxfd::kNoPage ? ENOMEM : r == phxfd::kBusy ? EBUSY : EIO;
 }
 
@@ -545,9 +546,13 @@ void PhxBringup::faultDefQuiesce() {
 int PhxBringup::faultDefStat(char *b, size_t n) {
     if (!mmio)
         return snprintf(b, n, "no mmio");
-    const uint32_t cntl = rreg(phxfd::kRegCntl), dlo = rreg(phxfd::kRegDefLo), dhi = rreg(phxfd::kRegDefHi);
-    const uint32_t st = rreg(phxfd::kRegStatus), alo = rreg(phxfd::kRegAddrLo), ahi = rreg(phxfd::kRegAddrHi);
-    const uint32_t grbm = rreg(phxfd::kRegGrbmStatus);
+    const uint32_t cntl = rreg(phxfd::regAddr(phxfd::kRegCntl, gGcL2Shift, gGcVmShift));
+    const uint32_t dlo = rreg(phxfd::regAddr(phxfd::kRegDefLo, gGcL2Shift, gGcVmShift));
+    const uint32_t dhi = rreg(phxfd::regAddr(phxfd::kRegDefHi, gGcL2Shift, gGcVmShift));
+    const uint32_t st = rreg(phxfd::regAddr(phxfd::kRegStatus, gGcL2Shift, gGcVmShift));
+    const uint32_t alo = rreg(phxfd::regAddr(phxfd::kRegAddrLo, gGcL2Shift, gGcVmShift));
+    const uint32_t ahi = rreg(phxfd::regAddr(phxfd::kRegAddrHi, gGcL2Shift, gGcVmShift));
+    const uint32_t grbm = rreg(phxfd::regAddr(phxfd::kRegGrbmStatus, gGcL2Shift, gGcVmShift));
     bool have = false;
     uint32_t nd = 0, off = 0xFFFFFFFFu, val = 0;
     uint64_t pa = 0;

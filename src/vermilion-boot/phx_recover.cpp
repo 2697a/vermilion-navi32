@@ -21,8 +21,8 @@ struct PhxRecEnv {
     uint32_t (PhxBringup::*r)(uint32_t) const;
     void (PhxBringup::*w)(uint32_t, uint32_t) const;
     uint64_t stalledAt;   // the global retired value of the stall
-    uint32_t rd(uint32_t reg) { return (p->*r)(reg); }
-    void wr(uint32_t reg, uint32_t v) { (p->*w)(reg, v); }
+    uint32_t rd(uint32_t reg) { return (p->*r)(phxrec::regAddr(reg, gGcL2Shift)); }
+    void wr(uint32_t reg, uint32_t v) { (p->*w)(phxrec::regAddr(reg, gGcL2Shift), v); }
     void delayUs(uint32_t us) { IODelay(us); }
     bool moved() { return p->gpuRetired() > stalledAt; }
 };
@@ -75,8 +75,10 @@ void PhxBringup::recoverPoll() {
         return;
     }
     // past the threshold, once per stall: read the latched fault (a dummy read first, as Linux after a fault IV)
-    (void)rreg(phxrec::kRegStatus);
-    const uint32_t st = rreg(phxrec::kRegStatus), alo = rreg(phxrec::kRegAddrLo), ahi = rreg(phxrec::kRegAddrHi);
+    (void)rreg(phxrec::regAddr(phxrec::kRegStatus, gGcL2Shift));
+    const uint32_t st = rreg(phxrec::regAddr(phxrec::kRegStatus, gGcL2Shift));
+    const uint32_t alo = rreg(phxrec::regAddr(phxrec::kRegAddrLo, gGcL2Shift));
+    const uint32_t ahi = rreg(phxrec::regAddr(phxrec::kRegAddrHi, gGcL2Shift));
     const uint32_t owned = recoverOwned();
     const phxrec::Input in{gRecOn != 0, gFdOn != 0, stalled, thr, false, st, owned};
     uint32_t vmid = 0;

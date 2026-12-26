@@ -28,6 +28,15 @@ constexpr uint32_t kRegDefLo = 0x282B, kRegDefHi = 0x282C;     // GCVM_L2_PROTEC
 constexpr uint32_t kRegInvReq = 0x291C, kRegInvAck = 0x292E;   // GCVM_INVALIDATE_ENG17_REQ / ACK
 constexpr uint32_t kRegGrbmStatus = 0x2004;
 
+// GC 11.0.3 (Navi 32) moves GCVM_L2_PROTECTION_FAULT_* by +0x04 (gGcL2Shift) and
+// GCVM_INVALIDATE_ENG17_REQ/ACK by +0x10 (gGcVmShift) against GC 11.0.0 (Navi 31).
+// GRBM_STATUS (0x2004) is unshifted on both (Linux gc_11_0_3_offset.h).
+inline constexpr uint32_t regAddr(uint32_t base, uint32_t l2Shift, uint32_t vmShift) {
+    return (base >= kRegCntl && base <= kRegDefHi) ? (base + l2Shift)
+         : (base == kRegInvReq || base == kRegInvAck) ? (base + vmShift)
+         : base;
+}
+
 constexpr uint32_t kCntlBoot = 0x00000002u;         // mesboot gart(): ALLOW_SUBSEQUENT_PROTECTION_FAULT_STATUS_ADDR_UPDATES only
 // bits 2-12: RANGE, PDE0, PDE1, PDE2, TRANSLATE_FURTHER, NACK, DUMMY_PAGE, VALID, READ, WRITE, EXECUTE _ENABLE_DEFAULT
 constexpr uint32_t kEnableDefault = 0x00001FFCu;

@@ -29,6 +29,12 @@ constexpr uint32_t kRegStatus = 0x2828;                        // GCVM_L2_PROTEC
 constexpr uint32_t kRegAddrLo = 0x2829, kRegAddrHi = 0x282A;   // GCVM_L2_PROTECTION_FAULT_ADDR_LO32 / HI32 (page >> 12)
 constexpr uint32_t kCntlClear = 0x1u;                          // CNTL CLEAR_PROTECTION_FAULT_STATUS_ADDR
 
+// GC 11.0.3 (Navi 32) moves GCVM_L2_PROTECTION_FAULT_* by +0x04 (gGcL2Shift) against GC 11.0.0 (Navi 31).
+// SQ_CMD (0x237B = 0x1260 + 0x111b) is unshifted on both (Linux gc_11_0_3_offset.h).
+inline constexpr uint32_t regAddr(uint32_t base, uint32_t l2Shift) {
+    return (base >= kRegCntl && base <= kRegAddrHi) ? (base + l2Shift) : base;
+}
+
 constexpr uint32_t kFirstUserVmid = 8, kLastUserVmid = 15;     // the VMIDs the kext lends to client contexts
 // SQ_CMD: CMD 3 (SQ_IND_CMD_CMD_KILL) | MODE 1 (SQ_IND_CMD_MODE_BROADCAST) << 4 | CHECK_VMID << 7; VM_ID << 28
 constexpr uint32_t kKillBase = 0x00000093u;
