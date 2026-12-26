@@ -612,6 +612,32 @@ static void nvmtl_install_hw_resource_pools(id dev)
     set(dev, NSSelectorFromString(@"setHwResourcePool:count:"), pools, 3);
     nvlog("  hw resource pools: installed 3 (slot 2 + count)");
 }
+/* Open one lightweight kIOAccel2DContext2 (type 2 -> NMX2DContext / IOAccelSubmitter2) on the
+ * accelerator for non-WindowServer processes so Activity Monitor's process table shows per-app
+ * "% GPU" and "GPU Time" (VermilionAccel's NMXAccelStatistics syncs accumulatedGPUTime and
+ * lastSubmittedTime from VermilionBoot onto every live IOAccelSubmitter2 child by PID).
+ * WindowServer already opens its own NMX2DContext; sandboxed processes that disallow type 2
+ * simply fail silently without affecting Metal initialization. NVMTL_NO_2DCTX=1 disables this. */
+static void nvmtl_attach_gpu_stats_ctx(mach_port_t port)
+{
+    static io_connect_t g_stats_ctx = IO_OBJECT_NULL;
+    static dispatch_once_t once;
+    if (!port || nvmtl_vk_vendor() != 0x1002) return;
+    const char *prog = getprogname();
+    if (prog && strcmp(prog, "WindowServer") == 0) return;
+    const char *off = getenv("NVMTL_NO_2DCTX");
+    if (off && off[0] == '1') return;
+    dispatch_once(&once, ^{
+        io_connect_t conn = IO_OBJECT_NULL;
+        kern_return_t kr = IOServiceOpen(port, mach_task_self(), 2 /* kIOAccel2DContext2 */, &conn);
+        if (kr == KERN_SUCCESS && conn != IO_OBJECT_NULL) {
+            g_stats_ctx = conn;
+            nvlog("  gpu-stats: opened NMX2DContext (0x%x) for %s", conn, prog ? prog : "?");
+        } else {
+            nvlog("  gpu-stats: NMX2DContext open skipped for %s (kr=0x%x)", prog ? prog : "?", kr);
+        }
+    });
+}
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port {
     nvlog("-[NVMTLDevice initWithAcceleratorPort:%u] in %s", port, getprogname());
     self = [super initWithAcceleratorPort:port];
@@ -631,6 +657,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
         nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
         return nil;
     }
+    nvmtl_attach_gpu_stats_ctx(port);
     nvmtl_gl_caps_enable();
     if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
         nvmtl_nvdec_register();
