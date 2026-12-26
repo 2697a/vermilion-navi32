@@ -20,6 +20,7 @@
 #include <time.h>
 #include <stdarg.h>
 #include <dlfcn.h>
+#include <notify.h>
 #include <unistd.h>
 #include <execinfo.h>
 #include <os/log.h>
@@ -406,11 +407,58 @@ static CFDictionaryRef make_attrs(int32_t w, int32_t h, OSType fmt)
     return d;
 }
 
+/* Cross-process VCN4 encode-active check (paired with libphxenc_vt.c).
+ * Uses Darwin notifyd so it works inside App Sandbox without filesystem writes.
+ * Cancels the reader token immediately so notifyd auto-clears state if the encoder dies. */
+static int phx_vcn_encoder_is_active(uint64_t *age_sec_out)
+{
+    const char *allow = getenv("PHXDEC_ALLOW_CONCURRENT_ENC");
+    if (allow && allow[0] == '1')
+        return 0;
+    int tok = NOTIFY_TOKEN_INVALID;
+    if (notify_register_check("com.phx.vcn.enc.active", &tok) != NOTIFY_STATUS_OK)
+        return 0;
+    uint64_t st = 0;
+    uint32_t rc = notify_get_state(tok, &st);
+    notify_cancel(tok);
+    if (rc != NOTIFY_STATUS_OK || !(st & (1ULL << 63)))
+        return 0;
+    uint64_t ts = st & 0x7FFFFFFFFFFFFFFFULL;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ULL;
+    if (now < ts)
+        return 0;
+    uint64_t age = now - ts;
+    if (age > 5)
+        return 0;
+    if (age_sec_out)
+        *age_sec_out = age;
+    return 1;
+}
+
 static OSStatus StartSession(VTVideoDecoderRef d, VTVideoDecoderSession s, CMVideoFormatDescriptionRef fd)
 {
     const FourCharCode st = CMFormatDescriptionGetMediaSubType(fd);
     const CMVideoDimensions dim = CMVideoFormatDescriptionGetDimensions(fd);
     NOTE("StartSession enter: %c%c%c%c %dx%d", FCC(st), dim.width, dim.height);
+    {
+        const char *prog = getprogname();
+        const char *allow_wp = getenv("PHXDEC_ALLOW_WALLPAPER");
+        if (prog && strcmp(prog, "WallpaperAerialsExtension") == 0 && !(allow_wp && allow_wp[0] == '1')) {
+            NOTE("StartSession: WallpaperAerialsExtension excluded from VCN4 decode, falling back to Apple decoder");
+            return kVTVideoDecoderUnsupportedDataFormatErr;
+        }
+        const char *allow_over4k = getenv("PHXDEC_ALLOW_OVER4K");
+        if ((dim.width > 4096 || dim.height > 2304) && !(allow_over4k && allow_over4k[0] == '1')) {
+            NOTE("StartSession: %dx%d exceeds 4K VCN4 safe limit, falling back to Apple decoder", dim.width, dim.height);
+            return kVTVideoDecoderUnsupportedDataFormatErr;
+        }
+        uint64_t enc_age = 0;
+        if (phx_vcn_encoder_is_active(&enc_age)) {
+            NOTE("StartSession: VCN4 encoder active (age %llu s), falling back to Apple decoder",
+                 (unsigned long long)enc_age);
+            return kVTVideoDecoderUnsupportedDataFormatErr;
+        }
+    }
     const int av1 = st == 'av01';
     const int h264 = st == 'avc1';
     if (st != 'hvc1' && st != 'hev1' && !av1 && !h264) {
@@ -872,6 +920,12 @@ __attribute__((visibility("default"))) OSStatus PhxDecHEVC_CreateInstance(FourCh
 // Registers the decoder for 'hvc1' and 'hev1' in this process. Returns 0 or the first OSStatus.
 __attribute__((visibility("default"))) OSStatus phxdec_register(void)
 {
+    const char *prog = getprogname();
+    const char *allow_wp = getenv("PHXDEC_ALLOW_WALLPAPER");
+    if (prog && strcmp(prog, "WallpaperAerialsExtension") == 0 && !(allow_wp && allow_wp[0] == '1')) {
+        note("register: skipped for WallpaperAerialsExtension (prevents multi-5.6K VCN4 hang; PHXDEC_ALLOW_WALLPAPER=1 to override)");
+        return noErr;
+    }
     // Blink A/B: with this flag the decoder is not registered in the client process, so VideoToolbox picks
     // the static PhxVideoDecoder.bundle and decodes remote in VTDecoderXPCService (the path that showed no blink)
     if (access("/Library/GPUBundles/nvmtl/phxdec-noinproc", F_OK) == 0) {
