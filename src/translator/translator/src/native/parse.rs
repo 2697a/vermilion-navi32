@@ -561,6 +561,9 @@ pub(super) fn is_ignored_intrinsic(name: &str) -> bool {
         || name.starts_with("llvm.smin.")
         || name.starts_with("llvm.abs.")
         || name.starts_with("llvm.usub.sat.")
+        || name.starts_with("llvm.uadd.sat.")
+        || name.starts_with("llvm.ssub.sat.")
+        || name.starts_with("llvm.sadd.sat.")
 }
 
 pub(super) fn is_ignored_call_line(line: &str) -> bool {

@@ -40,12 +40,13 @@ public:
     bool gpuReady() const { return gq[0].ready || gq[1].ready; }
     // one GPUVM context (VMID 8..15) per client process: RADV instances allocate VAs independently
     uint32_t vmidAlloc();
-    void vmidFree(uint32_t vmid, uint64_t lastSeq);
+    void vmidFree(uint32_t vmid, uint64_t lastSeq, uint64_t lastVcnSeq = 0);
     IOReturn vmMap(uint32_t vmid, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size);
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
     uint64_t gpuRetired() const { return gpuRetiredMask(~0u); }
     uint64_t gpuRetiredMask(uint32_t qmask) const;   // b72: only the queues in qmask (bit i = gq[i])
+    uint64_t vcnRetired() const { return gq[2].ready ? queueFence(gq[2]) : gSeq; }
     uint32_t submitQueueBit(bool gfx, bool vcn) const;
     // scanout (selectors 9..14): one client at a time flips VRAM slots it fills on the GPU onto HUBP0
     IOReturn vmMapVram(uint32_t vmid, uint64_t va, uint64_t vramOff, uint64_t size);
@@ -631,6 +632,11 @@ private:
     bool sessionClaimed{false};
     uint32_t vmid{0};        // this client's GPUVM context, taken on its first GPU mapping or submission
     uint64_t lastSeq{0};     // its newest submission: the context is released only once the GPU is past it
+    uint64_t lastVcnSeq{0};  // its newest VCN submission: checked against hardware VCN fence independent of gVcnStuck
+    bool clientWorkRetired(uint64_t target) const {
+        if (owner->gpuRetired() < target) return false;
+        if (lastVcnSeq && owner->vcnRetired() < (target < lastVcnSeq ? target : lastVcnSeq)) return false;
+        return true; }
     bool ensureVmid() {
         if (vmid) return true;
         if (!(vmid = owner->vmidAlloc())) return false;
@@ -651,11 +657,27 @@ private:
         const uint64_t s = lastSeq;
         for (int i = 0; i < 2000 && owner->gpuRetired() < s; i++) { owner->recoverPoll(); IOSleep(1); }
         const uint64_t d = owner->gpuRetired();
-        if (d >= s) return true;
-        OSIncrementAtomic(&gVmUnmapTimeouts);
-        char n[20] = {0}; proc_selfname(n, sizeof n);
-        IOLog("PhxBringup: %s: pid %d %s: GPU at %llu, client's last submission %llu after 2 s - left mapped\n", why, proc_selfpid(), n, d, s);
-        return false; }
+        if (d < s) {
+            OSIncrementAtomic(&gVmUnmapTimeouts);
+            char n[20] = {0}; proc_selfname(n, sizeof n);
+            IOLog("PhxBringup: %s: pid %d %s: GPU at %llu, client's last submission %llu after 2 s - left mapped\n", why, proc_selfpid(), n, d, s);
+            return false;
+        }
+        // A killed video process can leave in-flight jobs on VCN4 even after the 200 ms watchdog
+        // lets gpuRetired() bypass gq[2] for WindowServer. VCN4 cannot survive unmapping or freeing
+        // pages under a running job, so wait up to 1 s for the VCN hardware fence before releasing.
+        const uint64_t vs = lastVcnSeq;
+        if (vs) {
+            for (int i = 0; i < 1000 && owner->vcnRetired() < vs; i++) IOSleep(1);
+            const uint64_t vd = owner->vcnRetired();
+            if (vd < vs) {
+                OSIncrementAtomic(&gVmUnmapTimeouts);
+                char n[20] = {0}; proc_selfname(n, sizeof n);
+                IOLog("PhxBringup: %s: pid %d %s: VCN at %llu, client's last VCN submission %llu after 1 s - left mapped\n", why, proc_selfpid(), n, vd, vs);
+                return false;
+            }
+        }
+        return true; }
     Bo *bos{nullptr};      // PHXN_MAX_BOS entries, index = handle
     Map *maps{nullptr};    // kMaxMaps entries
     bool ctx[PHXN_MAX_CTX + 1]{};

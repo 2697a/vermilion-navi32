@@ -2178,6 +2178,26 @@ pub(crate) fn inline_and_forward_object_fields(san_ll: &str) -> Option<String> {
     Some(out)
 }
 
+/// The module with every helper made internal, so that the inliner may splice it: ANGLE compiles a WebGL shader's user
+/// main (`ANGLE__0_main`) as an external definition though only the entry calls it. A function the module's metadata names
+/// (an entry point, a visible function) and a static initializer keep their linkage. None when nothing changes.
+pub(crate) fn internalize_helpers(san_ll: &str) -> Option<String> {
+    let mut items = parse_items(san_ll)?;
+    let metadata: Vec<String> =
+        san_ll.lines().filter(|line| line.starts_with('!')).map(str::to_string).collect();
+    let mut changed = false;
+    for item in &mut items {
+        let Item::Func(f) = item else { continue };
+        let Some(sig) = parse_def_header(&f.header) else { continue };
+        if sig.internal || sig.static_initializer || lines_mention_symbol(&metadata, &sig.name) {
+            continue;
+        }
+        f.header = f.header.replacen("define ", "define internal ", 1);
+        changed = true;
+    }
+    changed.then(|| render(&items, san_ll.ends_with('\n')))
+}
+
 /// A switch becomes an if/else-if chain, one test block per distinct case target (`if (t == A || t == B) ... else if
 /// (t == C) ...` as clang emits it). Once a helper is inlined, the arm that returned no longer ends the function, and the
 /// structurizer found no merge for the switch (Blender's Eevee light loop, the inlined light-attenuation helper); the

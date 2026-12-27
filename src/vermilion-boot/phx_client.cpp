@@ -329,7 +329,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     if (lock)
         IOLockUnlock(lock);
     if (vmid && owner) {
-        owner->vmidFree(vmid, lastSeq);
+        owner->vmidFree(vmid, lastSeq, lastVcnSeq);
         vmid = 0;
     }
     if (sessionClaimed && owner) {
@@ -342,7 +342,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
 
 void IOAccelPhxNativeClient::free() {
     if (vmid && owner) {
-        owner->vmidFree(vmid, lastSeq);
+        owner->vmidFree(vmid, lastSeq, lastVcnSeq);
         vmid = 0;
     }
     if (!leaked)
@@ -768,7 +768,7 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     // the GPU may still be running work that reads this BO, and a mapping left behind would keep its freed pages
     // reachable. b52: unless it is a scanout slot, the release waits for this client's last submission off the lock:
     // it is recorded here and finished by reap() once that seqno retired (handle, pages and maps stay until then)
-    if (!b->scanSlot && vmid && owner->gpuRetired() < lastSeq) {
+    if (!b->scanSlot && vmid && !clientWorkRetired(lastSeq)) {
         b->freeSeq = lastSeq;
         deferred++;
         OSIncrementAtomic(&gDeferFrees);
@@ -810,7 +810,12 @@ void IOAccelPhxNativeClient::finishFree(uint32_t h) {
 void IOAccelPhxNativeClient::reap() {
     if (!deferred || !owner)
         return;
-    const uint64_t r = owner->gpuRetired();
+    uint64_t r = owner->gpuRetired();
+    if (lastVcnSeq) {
+        const uint64_t vr = owner->vcnRetired();
+        if (vr < lastVcnSeq && vr < r)
+            r = vr;
+    }
     if (r == reapedAt)
         return;
     reapedAt = r;
@@ -830,11 +835,11 @@ void IOAccelPhxNativeClient::reap() {
 }
 
 bool IOAccelPhxNativeClient::waitRetired(uint64_t s, const char *why) {
-    for (int i = 0; i < 20000 && owner->gpuRetired() < s; i++) {
+    for (int i = 0; i < 20000 && !clientWorkRetired(s); i++) {
         owner->recoverPoll();   // b127: the client lock is held, never gpuLock (client -> gpuLock order)
         IODelay(100);
     }
-    if (owner->gpuRetired() >= s)
+    if (clientWorkRetired(s))
         return true;
     OSIncrementAtomic(&gDeferWaitTimeouts);
     char n[20] = {0}; proc_selfname(n, sizeof n);
@@ -874,7 +879,7 @@ void IOAccelPhxNativeClient::boRelease(Bo &b) {
     // seqno, or the client's last submission); finishFree and freeAll unmapped it first. Otherwise (free() without the
     // close's wait) it is never handed out again in this boot.
     if (b.vram && owner) {
-        if (owner->gpuRetired() < (b.freeSeq ? b.freeSeq : lastSeq)) {
+        if (!clientWorkRetired(b.freeSeq ? b.freeSeq : lastSeq)) {
             OSIncrementAtomic64(&gVramLeaked);
             if (b.wsPrivate) gWsPrivate.quarantine(b.size);
         } else if (b.visVram)
@@ -990,7 +995,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     }
     for (int i = 0; i < kMaxMaps; i++) {
         if (maps[i].used && !maps[i].unmapSeq && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
-            if (vmid && owner->gpuRetired() < lastSeq) {   // b52: cleared by reap() once the GPU is past it
+            if (vmid && !clientWorkRetired(lastSeq)) {   // b52: cleared by reap() once the GPU is past it
                 maps[i].unmapSeq = lastSeq;
                 deferred++;
                 OSIncrementAtomic(&gDeferUnmaps);
@@ -1179,13 +1184,16 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
             if ((ibi.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC) != (ib0.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC))
                 return kIOReturnBadArgument;
         }
-        const IOReturn r = ib0.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC
+        const bool isVcn = ib0.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC;
+        const IOReturn r = isVcn
                                ? owner->gpuSubmitVcn(vmid, va, dw, h.num_ibs, &seq)
                                : owner->gpuSubmit(vmid, ib0.ip_type == PHX_AMDGPU_HW_IP_GFX, va, dw, h.num_ibs, &seq);
         if (r != kIOReturnSuccess)
             return r;
-        qmask |= owner->submitQueueBit(ib0.ip_type == PHX_AMDGPU_HW_IP_GFX, ib0.ip_type == PHX_AMDGPU_HW_IP_VCN_ENC);
+        qmask |= owner->submitQueueBit(ib0.ip_type == PHX_AMDGPU_HW_IP_GFX, isVcn);
         lastSeq = seq;
+        if (isVcn)
+            lastVcnSeq = seq;
         emitted = seq;   // externalMethod already holds `lock`
         if (fb) {
             pendFenceHandle = h.fence_handle;

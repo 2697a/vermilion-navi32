@@ -1752,6 +1752,16 @@ pub fn inline_and_forward_object_fields(ll: &str) -> Option<String> {
     native::inline_and_forward_object_fields(ll)
 }
 
+/// See native::inline::internalize_helpers.
+pub fn internalize_helpers(ll: &str) -> Option<String> {
+    native::internalize_helpers(ll)
+}
+
+/// How many texture reads this thread's translations have answered with zero since the last call.
+pub fn take_null_texture_results() -> u32 {
+    passes::take_null_texture_results()
+}
+
 thread_local! {
     static ARGBUF_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

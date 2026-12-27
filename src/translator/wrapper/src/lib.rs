@@ -98,7 +98,32 @@ fn translate_one(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
 fn translate_with_pointer_retry(
     ll: &str, translate: impl Fn(&str) -> Result<Vec<u8>, String>,
 ) -> Result<Vec<u8>, String> {
-    match translate(ll) {
+    // ANGLE hands a WebGL shader's sampler array to its user main as an object of pointers to the elements of
+    // array<texture2d, N> and array<sampler, N>. As written, a pointer read back from that object is no image or
+    // sampler: the module fails, or the sample is answered with zero without an error (xterm.js / VS Code terminal).
+    // Inlining the helper and forwarding the object's fields recovers the elements; only kept when fewer reads are
+    // answered with zero.
+    let has_resource_array = ll.lines().any(|line| {
+        line.starts_with("define ") && line.contains(" x ptr addrspace(") && line.contains("ptr byval([")
+    });
+    metal2vulkan::take_null_texture_results();
+    let first = translate(ll);
+    let zeroed = metal2vulkan::take_null_texture_results();
+    if has_resource_array && (first.is_err() || zeroed > 0) {
+        let lost = if first.is_ok() { zeroed } else { u32::MAX };
+        let internal = metal2vulkan::internalize_helpers(ll);
+        let src = internal.as_deref().unwrap_or(ll);
+        if let Some(inlined) = metal2vulkan::inline_and_forward_object_fields(src) {
+            metal2vulkan::take_null_texture_results();
+            if let Ok(v) = translate(&inlined) {
+                let retry_zeroed = metal2vulkan::take_null_texture_results();
+                if retry_zeroed < lost {
+                    return Ok(v);
+                }
+            }
+        }
+    }
+    match first {
         Ok(v) => Ok(v),
         // A future loop-edge pointer load can refer to the same immutable local
         // object field as an earlier load. Before scalar replacement its source
@@ -524,6 +549,17 @@ pub extern "C" fn nvmtl_translate_fc(
         Ok(v) => v,
         Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
     };
+    if let Some(reduced) = reduce::reduce(specialized.as_str()) {
+        metal2vulkan::take_null_texture_results();
+        if let Ok(spv) = translate_one(&reduced, st) {
+            if metal2vulkan::take_null_texture_results() == 0 {
+                let mut b = spv.into_boxed_slice();
+                unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
+                std::mem::forget(b);
+                return 0;
+            }
+        }
+    }
     match translate_one(specialized.as_str(), st) {
         Ok(spv) => {
             let mut b = spv.into_boxed_slice();
@@ -618,6 +654,8 @@ mod table_ubo;
 mod g2_inline;
 mod linearize;
 mod tg_struct_info;
+mod llvmc;
+mod reduce;
 
 mod uniform_cbuf;
 

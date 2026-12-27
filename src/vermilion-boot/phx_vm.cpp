@@ -227,7 +227,7 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
 
 // Returns a context once the GPU is past the client's last submission (bounded wait): the tables used so far are
 // cleared, so nothing the client mapped stays reachable, and its hardware VMID (if any) is freed.
-void PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
+void PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq, uint64_t lastVcnSeq) {
     if (!vmCtx(handle))
         return;
     int waited = 0;
@@ -236,17 +236,26 @@ void PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
         IOSleep(1);
     }
     const uint64_t done = gpuRetired();
+    int vcnWaited = 0;
+    uint64_t vcnDone = lastVcnSeq ? vcnRetired() : 0;
+    if (lastVcnSeq) {
+        for (; vcnWaited < 1000 && vcnRetired() < lastVcnSeq; vcnWaited++)
+            IOSleep(1);
+        vcnDone = vcnRetired();
+    }
+    const bool notIdle = done < lastSeq || (lastVcnSeq && vcnDone < lastVcnSeq);
     {
         const VmCtx &cc = vm[handle - 1];
-        IOLog("PhxBringup: context %u (pid %d %s) closed: hw VMID %u, last submission %llu, GPU at %llu after %d ms%s\n", handle,
+        IOLog("PhxBringup: context %u (pid %d %s) closed: hw VMID %u, last submission %llu, GPU at %llu after %d ms%s%s\n", handle,
               ctxPid[handle - 1], ctxName[handle - 1], cc.hw, lastSeq, done, waited,
-              done < lastSeq ? " - NOT IDLE: tables kept, context retired for this boot" : "");
+              lastVcnSeq && vcnDone < lastVcnSeq ? " (VCN still active)" : "",
+              notIdle ? " - NOT IDLE: tables kept, context retired for this boot" : "");
     }
     // A context whose work may still be running keeps its tables: clearing them turned a slow or stuck submission into a
     // VM fault on a root with nothing mapped (GCVM fault, VMID 11/12, 2026-10-24). It stays busy, so it is never reused;
     // its hardware VMID is lent again only once the GPU passes that VMID's last submission (vmBind).
     OSIncrementAtomic(&gVmCtxCloses);
-    if (done < lastSeq) {
+    if (notIdle) {
         OSIncrementAtomic(&gVmCtxRetired);
         return;
     }
