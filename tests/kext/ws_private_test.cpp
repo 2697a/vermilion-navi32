@@ -29,26 +29,26 @@ int main() {
     WsBudget b{};
     CHECK(!b.pid() && !b.reserve(200,M));
     b.configure(200);
-    CHECK(!b.reserve(201,M) && !b.reserve(200,0) && !b.reserve(200,512*M+1));
-    auto first=b.reserve(200,256*M);
+    CHECK(!b.reserve(201,M) && !b.reserve(200,0) && !b.reserve(200,1024*M+1));
+    auto first=b.reserve(200,512*M);
     CHECK(first && b.commit(first));
-    auto second=b.reserve(200,200*M);
+    auto second=b.reserve(200,400*M);
     CHECK(second && b.commit(second));
-    CHECK(b.used()==456*M && !b.reserve(200,56*M+1));
-    auto third=b.reserve(200,56*M);
-    CHECK(third && b.used()==512*M && !b.reserve(200,4096));
+    CHECK(b.used()==912*M && !b.reserve(200,112*M+1));
+    auto third=b.reserve(200,112*M);
+    CHECK(third && b.used()==1024*M && !b.reserve(200,4096));
     b.configure(0); b.configure(200);
     CHECK(!b.commit(third));
-    b.cancel(56*M,true);
-    CHECK(b.used()==456*M && b.peak()==512*M);
+    b.cancel(112*M,true);
+    CHECK(b.used()==912*M && b.peak()==1024*M);
     b.configure(0);
     CHECK(!b.reserve(200,4096));
-    b.retire(256*M); b.retire(200*M);
+    b.retire(512*M); b.retire(400*M);
     CHECK(!b.used() && b.placed()==2 && b.released()==2);
     b.configure(200);
     CHECK(b.reserve(200,4096) && b.used()==65536);
     b.cancel(4096,false);
-    CHECK(b.used()==65536 && b.withheld()==65536 && !b.reserve(200,512*M));
+    CHECK(b.used()==65536 && b.withheld()==65536 && !b.reserve(200,1024*M));
     // Simultaneous clients share the cap. Hold all successes until the final check.
     WsBudget c{}; c.configure(200);
     std::atomic<int> accepted{0};
@@ -60,9 +60,9 @@ int main() {
         }
     });
     for (auto &t:threads) t.join();
-    CHECK(accepted==512 && c.used()==512*M && c.peak()==512*M && c.placed()==512);
+    CHECK(accepted==1024 && c.used()==1024*M && c.peak()==1024*M && c.placed()==1024);
     for(int i=0;i<accepted;++i)c.retire(M);
-    CHECK(c.used()==0 && c.released()==512 && c.requests()==2048 && c.fallback()==1536);
+    CHECK(c.used()==0 && c.released()==1024 && c.requests()==2048 && c.fallback()==1024);
     std::printf("ws_private_test: %d/%d passed\n",checks-errors,checks);
     return errors!=0;
 }

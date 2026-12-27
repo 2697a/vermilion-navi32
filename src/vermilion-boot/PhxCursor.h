@@ -11,8 +11,10 @@
 namespace phxcursor {
 
 constexpr uint32_t kMaxDim = 64u;
+constexpr uint32_t kMaxSrcDim = 128u;
 constexpr uint32_t kPitchPixels = 64u;
 constexpr uint32_t kImageBytes = kPitchPixels * kMaxDim * 4u;   // 16 KiB inside the 64 KiB VRAM slot
+constexpr uint32_t kSrcBytes = kMaxSrcDim * kMaxSrcDim * 4u;    // 64 KiB scratch for HiDPI cursor downscale
 
 // DCN 3.2.0 absolute BAR5 dword offsets (DMU segment 2 base 0x34c0, identical on Navi 31 and Navi 32).
 constexpr uint32_t kRegPriViewportDim    = 0x3AAAu;   // HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION: w | (h << 16)
@@ -65,6 +67,80 @@ inline bool spreadRows64(uint32_t *buf, uint32_t w, uint32_t h) {
         uint32_t *dst = buf + y * kPitchPixels;
         for (uint32_t x = 0; x < kPitchPixels; x++) dst[x] = 0u;
     }
+    return true;
+}
+
+// Symmetric round-to-nearest integer coordinate scaling (used for HiDPI scaled modes where desktop != physical raster).
+inline int32_t scaleCoord(int32_t v, uint32_t num, uint32_t den) {
+    if (!num || !den || num == den) return v;
+    const int64_t p = static_cast<int64_t>(v) * static_cast<int64_t>(num);
+    const int64_t half = static_cast<int64_t>(den) / 2;
+    return static_cast<int32_t>(p >= 0 ? (p + half) / static_cast<int64_t>(den)
+                                       : (p - half) / static_cast<int64_t>(den));
+}
+
+// Scale a tight sw x sh premultiplied ARGB8888 cursor into pitch-64 dst (<= 64x64) with bilinear filtering and zero padding.
+inline bool scaleImage64(const uint32_t *src, uint32_t sw, uint32_t sh,
+                         uint32_t numX, uint32_t denX, uint32_t numY, uint32_t denY,
+                         uint32_t *dst, uint32_t *outW, uint32_t *outH) {
+    if (!src || !dst || !sw || !sh || sw > kMaxSrcDim || sh > kMaxSrcDim ||
+        !numX || !denX || !numY || !denY)
+        return false;
+    uint32_t dw = static_cast<uint32_t>((static_cast<uint64_t>(sw) * numX + denX / 2u) / denX);
+    uint32_t dh = static_cast<uint32_t>((static_cast<uint64_t>(sh) * numY + denY / 2u) / denY);
+    if (!dw) dw = 1u;
+    if (!dh) dh = 1u;
+    if (dw > kMaxDim || dh > kMaxDim) return false;
+    if (dw == sw && dh == sh) {
+        for (uint32_t y = 0; y < dh; y++) {
+            uint32_t *row = dst + y * kPitchPixels;
+            const uint32_t *srow = src + y * sw;
+            for (uint32_t x = 0; x < dw; x++) row[x] = srow[x];
+            for (uint32_t x = dw; x < kPitchPixels; x++) row[x] = 0u;
+        }
+    } else {
+        for (uint32_t y = 0; y < dh; y++) {
+            // Center-aligned 16.16 fixed point source coordinate: (y + 0.5) * sh / dh - 0.5
+            int64_t syFixed = ((static_cast<int64_t>(y) * 2 + 1) * static_cast<int64_t>(sh) * 32768LL) /
+                                  static_cast<int64_t>(dh) - 32768LL;
+            if (syFixed < 0) syFixed = 0;
+            const int64_t maxY = static_cast<int64_t>(sh - 1u) << 16;
+            if (syFixed > maxY) syFixed = maxY;
+            const uint32_t y0 = static_cast<uint32_t>(syFixed >> 16);
+            const uint32_t y1 = y0 + 1u < sh ? y0 + 1u : y0;
+            const uint32_t fy = static_cast<uint32_t>(syFixed & 0xFFFFu) >> 8;  // 0..255
+            const uint32_t iy = 256u - fy;
+            uint32_t *row = dst + y * kPitchPixels;
+            for (uint32_t x = 0; x < dw; x++) {
+                int64_t sxFixed = ((static_cast<int64_t>(x) * 2 + 1) * static_cast<int64_t>(sw) * 32768LL) /
+                                      static_cast<int64_t>(dw) - 32768LL;
+                if (sxFixed < 0) sxFixed = 0;
+                const int64_t maxX = static_cast<int64_t>(sw - 1u) << 16;
+                if (sxFixed > maxX) sxFixed = maxX;
+                const uint32_t x0 = static_cast<uint32_t>(sxFixed >> 16);
+                const uint32_t x1 = x0 + 1u < sw ? x0 + 1u : x0;
+                const uint32_t fx = static_cast<uint32_t>(sxFixed & 0xFFFFu) >> 8;  // 0..255
+                const uint32_t ix = 256u - fx;
+                const uint32_t p00 = src[y0 * sw + x0], p10 = src[y0 * sw + x1];
+                const uint32_t p01 = src[y1 * sw + x0], p11 = src[y1 * sw + x1];
+                const uint32_t w00 = ix * iy, w10 = fx * iy, w01 = ix * fy, w11 = fx * fy;
+                uint32_t out = 0u;
+                for (uint32_t shift = 0; shift < 32; shift += 8) {
+                    const uint32_t c = ((p00 >> shift) & 0xFFu) * w00 + ((p10 >> shift) & 0xFFu) * w10 +
+                                       ((p01 >> shift) & 0xFFu) * w01 + ((p11 >> shift) & 0xFFu) * w11;
+                    out |= ((c + 32768u) >> 16) << shift;
+                }
+                row[x] = out;
+            }
+            for (uint32_t x = dw; x < kPitchPixels; x++) row[x] = 0u;
+        }
+    }
+    for (uint32_t y = dh; y < kMaxDim; y++) {
+        uint32_t *row = dst + y * kPitchPixels;
+        for (uint32_t x = 0; x < kPitchPixels; x++) row[x] = 0u;
+    }
+    if (outW) *outW = dw;
+    if (outH) *outH = dh;
     return true;
 }
 

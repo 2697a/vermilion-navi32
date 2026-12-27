@@ -85,6 +85,45 @@ int main() {
         ck((cnvcCtlEnable(c, false) & 1u) == 0u && (cnvcCtlEnable(c, true) & 1u) == 1u, "cnvcCtlEnable toggles bit 0");
     }
 
-    std::printf("cursor_test: 14/14 checks, %d failed\n", fails);
+    // 5. HiDPI coordinate scaling (3840x2160 -> 2560x1440 = 2/3, including negative edge clamping).
+    {
+        ck(scaleCoord(1488, 2560, 3840) == 992, "scaleCoord positive exact 2/3");
+        ck(scaleCoord(3840, 2560, 3840) == 2560, "scaleCoord right edge exact");
+        ck(scaleCoord(-9, 2560, 3840) == -6, "scaleCoord negative edge exact");
+        ck(scaleCoord(-10, 2560, 3840) == -7, "scaleCoord negative symmetric rounding");
+        ck(scaleCoord(1234, 1, 1) == 1234, "scaleCoord identity passthrough");
+    }
+
+    // 6. HiDPI cursor image downscale (2/3 bilinear into pitch-64 buffer + zero padding).
+    {
+        uint32_t src[96 * 96];
+        for (uint32_t i = 0; i < 96 * 96; i++) src[i] = 0x80402010u;
+        uint32_t dst[kPitchPixels * kMaxDim];
+        std::memset(dst, 0xCC, sizeof dst);
+        uint32_t ow = 0, oh = 0;
+        ck(scaleImage64(src, 96, 96, 2560, 3840, 1440, 2160, dst, &ow, &oh) && ow == 64 && oh == 64,
+           "scaleImage64(96x96 @ 2/3) fits exactly 64x64");
+        bool uniformOk = true;
+        for (uint32_t i = 0; i < 64 * 64; i++) if (dst[i] != 0x80402010u) { uniformOk = false; break; }
+        ck(uniformOk, "scaleImage64 preserves uniform premultiplied ARGB color exactly");
+
+        uint32_t src48[48 * 36];
+        for (uint32_t i = 0; i < 48 * 36; i++) src48[i] = 0xFF112233u;
+        std::memset(dst, 0xCC, sizeof dst);
+        ck(scaleImage64(src48, 48, 36, 2560, 3840, 1440, 2160, dst, &ow, &oh) && ow == 32 && oh == 24,
+           "scaleImage64(48x36 @ 2/3) -> 32x24");
+        bool padOk = true;
+        for (uint32_t y = 0; y < kMaxDim; y++) {
+            for (uint32_t x = 0; x < kPitchPixels; x++) {
+                const uint32_t want = (y < 24 && x < 32) ? 0xFF112233u : 0u;
+                if (dst[y * kPitchPixels + x] != want) { padOk = false; y = kMaxDim; break; }
+            }
+        }
+        ck(padOk, "scaleImage64 zero-pads unused tail columns and rows");
+        ck(!scaleImage64(src, 128, 128, 2560, 3840, 1440, 2160, dst, &ow, &oh),
+           "scaleImage64 rejects scaled result > 64x64");
+    }
+
+    std::printf("cursor_test: 24/24 checks, %d failed\n", fails);
     return fails ? 1 : 0;
 }

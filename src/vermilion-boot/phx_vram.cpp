@@ -190,8 +190,27 @@ IOReturn PhxBringup::vramFill(uint64_t off, uint64_t bytes, uint32_t value, uint
         const uint64_t ts = phxNowNs();
         while (!q.ready || queueFence(q) < seq) {
             if (!q.ready) { r = kIOReturnNotReady; break; }
-            if (phxNowNs() - ts > 2000000000ull) { r = kIOReturnTimeout; break; }
-            if (phxNowNs() - ts < 200000ull) IODelay(10); else IOSleep(1);
+            const uint64_t waited = phxNowNs() - ts;
+            if (waited > 2000000000ull) { r = kIOReturnTimeout; break; }
+            if (waited < 200000ull) {
+                IODelay(10);
+            } else if (gWaitIrq && gIrqOn && gEopIrq && !gIrqStorm) {
+                event_t ev = reinterpret_cast<event_t>(const_cast<SInt32 *>(&gFenceEvt));
+                uint64_t d;
+                clock_interval_to_deadline(gWaitIrqDlUs > 0 ? static_cast<uint32_t>(gWaitIrqDlUs) : 2000u, kMicrosecondScale, &d);
+                assert_wait_deadline(ev, THREAD_UNINT, d);
+                if (!q.ready || queueFence(q) >= seq)
+                    thread_wakeup(ev);
+                thread_block(THREAD_CONTINUE_NULL);
+            } else if (gWaitSleepLock) {
+                uint64_t d;
+                clock_interval_to_deadline(gWaitStepUs > 0 ? gWaitStepUs : 50, kMicrosecondScale, &d);
+                IOLockLock(gWaitSleepLock);
+                IOLockSleepDeadline(gWaitSleepLock, &gWaitSleepLock, d, THREAD_UNINT);
+                IOLockUnlock(gWaitSleepLock);
+            } else {
+                IOSleep(1);
+            }
         }
         if (r != kIOReturnSuccess) {
             // Sampled destination words cannot prove completion of every packet

@@ -263,8 +263,33 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_latch_line, CTLFLAG_RD | CTLFLAG_LOCKED
 extern struct sysctl_oid sysctl__debug_phxfb0_modes;   // navi32: defined below with its handler
 // b163: opt-in HUBP0 hardware cursor on head 0 (default 0 = software cursor; boot-arg phxcursor=1 or root sysctl)
 static int gPhxCursor = 0;
+static int gPhxCursorScale = 0;   // 0 = 1:1 passthrough, 1 = scale by phys/desk (HiDPI), 2 = scale by phys/(desk/2)
+static struct {
+    volatile int on, rot, angle;
+    volatile uint32_t deskW, deskH, physW, physH, rawW, rawH, outW, outH;
+    volatile int32_t rawX, rawY, outX, outY;
+    volatile SInt64 rej;
+} gCurFb;
+static int phxCursorFbSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    char b[256];
+    int len = snprintf(b, sizeof b,
+                       "on=%d rot=%d angle=%d desk=%ux%u phys=%ux%u scale=%d "
+                       "raw_w=%u raw_h=%u raw_x=%d raw_y=%d out_w=%u out_h=%u out_x=%d out_y=%d rej=%lld",
+                       gCurFb.on, gCurFb.rot, gCurFb.angle, gCurFb.deskW, gCurFb.deskH, gCurFb.physW, gCurFb.physH,
+                       gPhxCursorScale, gCurFb.rawW, gCurFb.rawH, gCurFb.rawX, gCurFb.rawY,
+                       gCurFb.outW, gCurFb.outH, gCurFb.outX, gCurFb.outY, (long long)gCurFb.rej);
+    if (len < 0) len = 0;
+    if (len >= static_cast<int>(sizeof b)) len = static_cast<int>(sizeof b) - 1;
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
 SYSCTL_INT(_debug, OID_AUTO, phxcursor, CTLFLAG_RW | CTLFLAG_LOCKED, &gPhxCursor, 0,
-           "b163: 1 = head-0 HUBP0 hardware cursor (when unrotated and PhxBringup b163+ has phx-cursor-fn), 0 = software cursor (default)");
+           "b163: 1 = head-0 HUBP0 hardware cursor (unrotated, including HiDPI scaled modes), 0 = software cursor");
+SYSCTL_INT(_debug, OID_AUTO, phxcursor_scale, CTLFLAG_RW | CTLFLAG_LOCKED, &gPhxCursorScale, 0,
+           "HiDPI cursor scaling: 0 = 1:1 raw, 1 = phys/desk, 2 = phys/(desk/2)");
+SYSCTL_PROC(_debug, OID_AUTO, phxcursor_fb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            phxCursorFbSysctl, "A", "PhxAMDFB hardware cursor coordinate/size telemetry (read only)");
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
                                               &sysctl__debug_phxfb_vbl_handlers, &sysctl__debug_phxfb_vbl_procs,
@@ -293,7 +318,7 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_resync, &sysctl__debug_phxfb_resyncs,
                                               &sysctl__debug_phxfb0_offer, &sysctl__debug_phxfb0_offer_opens,
                                               &sysctl__debug_phxfb0_swreq, &sysctl__debug_phxfb0_swtarget, &sysctl__debug_phxfb0_modes,
-                                              &sysctl__debug_phxcursor };
+                                              &sysctl__debug_phxcursor, &sysctl__debug_phxcursor_scale, &sysctl__debug_phxcursor_fb };
 
 // The class name carries "AMD": CoreDisplay tells the GPU vendor from the framebuffer's class name (Intel, AMD, NVDA,
 // AppleParavirt), and for any other name it turns IOPresentment off, which left the panel on the software compositor
@@ -1029,6 +1054,7 @@ public:
             if (!OSCompareAndSwap(0, 1, &gHead0SwBusy)) return kIOReturnBusy;
             r = switchHead0Mode(hw);
             if (r == kIOReturnSuccess && (rot || fRot.curValid)) phxRotSelect(fRot, fHead, rot ? (uint32_t)mode : 0);
+            if (r == kIOReturnSuccess && !hwCursorOn()) cursorHideIfActive();
             if (r == kIOReturnSuccess && fHdr) fDepth = depth;
             OSDecrementAtomic(&gHead0SwBusy);
             return r;
@@ -1037,6 +1063,7 @@ public:
         else { OSIncrementAtomic(&gHead0SwBusy); r = switchHead0Mode(hw); OSDecrementAtomic(&gHead0SwBusy); }   // hp0 holds meanwhile
 #endif
         if (r == kIOReturnSuccess && (rot || fRot.curValid)) phxRotSelect(fRot, fHead, rot ? (uint32_t)mode : 0);
+        if (r == kIOReturnSuccess && !hwCursorOn()) cursorHideIfActive();
         if (r == kIOReturnSuccess && fHdr) fDepth = depth;
         return r;
     }
@@ -1221,11 +1248,46 @@ public:
         }
         return IOFramebuffer::setAttribute(attribute, value);
     }
-    // b163: opt-in HUBP0 hardware cursor (head 0 only, unrotated only; inert while debug.phxcursor == 0)
+    // b163: opt-in HUBP0 hardware cursor (head 0 only, unrotated only -- allows HiDPI scaled angle-0 modes;
+    // inert while debug.phxcursor == 0)
     IOService *fCursorSvc = nullptr;
     uint32_t *fCursorBuf = nullptr;
+    uint32_t *fCursorSrcBuf = nullptr;
     bool fCursorActive = false;
-    bool hwCursorOn() const { return !fHead && gPhxCursor != 0 && !fRot.curValid && fCursorSvc != nullptr; }
+    bool hwCursorOn() const {
+        return !fHead && gPhxCursor != 0 && fCursorSvc != nullptr &&
+               (!fRot.curValid || fRot.cur.angle == phxrot::kRot0);
+    }
+    void cursorDesktopSize(uint32_t *dw, uint32_t *dh) const {
+        if (fRot.curValid && fRot.cur.angle == phxrot::kRot0) {
+            phxrot::desktopOf(fRot.cur.t, dw, dh);
+            if (*dw && *dh) return;
+        }
+        *dw = fWidth;
+        *dh = fHeight;
+    }
+    void cursorScaleRatio(uint32_t *numX, uint32_t *denX, uint32_t *numY, uint32_t *denY) const {
+        uint32_t dw = fWidth, dh = fHeight;
+        cursorDesktopSize(&dw, &dh);
+        const int mode = gPhxCursorScale;
+        if (mode == 1 && (dw != fWidth || dh != fHeight) && dw && dh && fWidth && fHeight) {
+            *numX = fWidth; *denX = dw; *numY = fHeight; *denY = dh;
+        } else if (mode == 2 && dw >= 2 && dh >= 2 && fWidth && fHeight) {
+            *numX = fWidth; *denX = dw / 2; *numY = fHeight; *denY = dh / 2;
+        } else {
+            *numX = 1; *denX = 1; *numY = 1; *denY = 1;
+        }
+    }
+    void cursorNoteMode() const {
+        if (fHead) return;
+        uint32_t dw = fWidth, dh = fHeight;
+        cursorDesktopSize(&dw, &dh);
+        gCurFb.on = hwCursorOn() ? 1 : 0;
+        gCurFb.rot = fRot.curValid ? 1 : 0;
+        gCurFb.angle = fRot.curValid ? fRot.cur.angle : 0;
+        gCurFb.deskW = dw; gCurFb.deskH = dh;
+        gCurFb.physW = fWidth; gCurFb.physH = fHeight;
+    }
     void cursorHideIfActive() {
         if (!fCursorActive || !fCursorSvc) return;
         phx_cursor_state st{PHX_CURSOR_ABI_VERSION, 0, 0, 0, fWidth, fHeight};
@@ -1233,43 +1295,85 @@ public:
         fCursorActive = false;
     }
     IOReturn setCursorImage(void *cursorImage) override {
+        cursorNoteMode();
         if (!hwCursorOn()) { cursorHideIfActive(); return kIOReturnUnsupported; }
         if (!fCursorBuf) {
             fCursorBuf = static_cast<uint32_t *>(IOMalloc(phxcursor::kImageBytes));
             if (!fCursorBuf) return kIOReturnNoMemory;
         }
-        bzero(fCursorBuf, phxcursor::kImageBytes);
+        uint32_t numX = 1, denX = 1, numY = 1, denY = 1;
+        cursorScaleRatio(&numX, &denX, &numY, &denY);
+        const bool scaling = numX != denX || numY != denY;
+        uint32_t *convBuf = fCursorBuf;
+        uint32_t maxW = phxcursor::kMaxDim, maxH = phxcursor::kMaxDim;
+        if (scaling) {
+            if (!fCursorSrcBuf) {
+                fCursorSrcBuf = static_cast<uint32_t *>(IOMalloc(phxcursor::kSrcBytes));
+                if (!fCursorSrcBuf) return kIOReturnNoMemory;
+            }
+            convBuf = fCursorSrcBuf;
+            bzero(fCursorSrcBuf, phxcursor::kSrcBytes);
+            maxW = static_cast<uint32_t>((static_cast<uint64_t>(phxcursor::kMaxDim) * denX) / numX);
+            maxH = static_cast<uint32_t>((static_cast<uint64_t>(phxcursor::kMaxDim) * denY) / numY);
+            if (maxW > phxcursor::kMaxSrcDim) maxW = phxcursor::kMaxSrcDim;
+            if (maxH > phxcursor::kMaxSrcDim) maxH = phxcursor::kMaxSrcDim;
+            if (!maxW) maxW = 1;
+            if (!maxH) maxH = 1;
+        } else {
+            bzero(fCursorBuf, phxcursor::kImageBytes);
+        }
         IOHardwareCursorDescriptor desc{};
         desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
         desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
-        desc.width = phxcursor::kMaxDim;
-        desc.height = phxcursor::kMaxDim;
+        desc.width = maxW;
+        desc.height = maxH;
         desc.bitDepth = kIO32ARGBPixelFormat;
         IOHardwareCursorInfo info{};
         info.majorVersion = kHardwareCursorInfoMajorVersion;
         info.minorVersion = kHardwareCursorInfoMinorVersion;
-        info.hardwareCursorData = reinterpret_cast<UInt8 *>(fCursorBuf);
+        info.hardwareCursorData = reinterpret_cast<UInt8 *>(convBuf);
         if (!convertCursorImage(cursorImage, &desc, &info) || !info.cursorWidth || !info.cursorHeight ||
-            info.cursorWidth > phxcursor::kMaxDim || info.cursorHeight > phxcursor::kMaxDim ||
-            !phxcursor::spreadRows64(fCursorBuf, info.cursorWidth, info.cursorHeight)) {
+            info.cursorWidth > maxW || info.cursorHeight > maxH) {
+            gCurFb.rawW = info.cursorWidth; gCurFb.rawH = info.cursorHeight;
+            OSIncrementAtomic64(&gCurFb.rej);
             cursorHideIfActive();
             return kIOReturnUnsupported;
         }
-        phx_cursor_image img{PHX_CURSOR_ABI_VERSION, info.cursorWidth, info.cursorHeight, fWidth, fHeight, fCursorBuf};
+        uint32_t outW = info.cursorWidth, outH = info.cursorHeight;
+        const bool ok = scaling
+            ? phxcursor::scaleImage64(fCursorSrcBuf, info.cursorWidth, info.cursorHeight,
+                                      numX, denX, numY, denY, fCursorBuf, &outW, &outH)
+            : phxcursor::spreadRows64(fCursorBuf, info.cursorWidth, info.cursorHeight);
+        if (!ok) {
+            gCurFb.rawW = info.cursorWidth; gCurFb.rawH = info.cursorHeight;
+            OSIncrementAtomic64(&gCurFb.rej);
+            cursorHideIfActive();
+            return kIOReturnUnsupported;
+        }
+        gCurFb.rawW = info.cursorWidth; gCurFb.rawH = info.cursorHeight;
+        gCurFb.outW = outW; gCurFb.outH = outH;
+        phx_cursor_image img{PHX_CURSOR_ABI_VERSION, outW, outH, fWidth, fHeight, fCursorBuf};
         const IOReturn r = fCursorSvc->callPlatformFunction("phxCursorImage", true, &img, nullptr, nullptr, nullptr);
         if (r == kIOReturnSuccess) fCursorActive = true;
         return r;
     }
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
+        cursorNoteMode();
         if (!hwCursorOn()) { cursorHideIfActive(); return kIOReturnUnsupported; }
-        phx_cursor_state st{PHX_CURSOR_ABI_VERSION, x, y, visible ? 1u : 0u, fWidth, fHeight};
+        uint32_t numX = 1, denX = 1, numY = 1, denY = 1;
+        cursorScaleRatio(&numX, &denX, &numY, &denY);
+        const int32_t ox = phxcursor::scaleCoord(x, numX, denX);
+        const int32_t oy = phxcursor::scaleCoord(y, numY, denY);
+        gCurFb.rawX = x; gCurFb.rawY = y;
+        gCurFb.outX = ox; gCurFb.outY = oy;
+        phx_cursor_state st{PHX_CURSOR_ABI_VERSION, ox, oy, visible ? 1u : 0u, fWidth, fHeight};
         const IOReturn r = fCursorSvc->callPlatformFunction("phxCursorState", true, &st, nullptr, nullptr, nullptr);
         if (r == kIOReturnSuccess) fCursorActive = visible;
         return r;
     }
     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
-        if (attribute == kIOHardwareCursorAttribute) { if (value) *value = hwCursorOn() ? 1 : 0; return kIOReturnSuccess; }
+        if (attribute == kIOHardwareCursorAttribute) { cursorNoteMode(); if (value) *value = hwCursorOn() ? 1 : 0; return kIOReturnSuccess; }
         return IOFramebuffer::getAttribute(attribute, value);
     }
     IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
@@ -1822,6 +1926,7 @@ bool PhxAMDFB::start(IOService *provider)
     phxRotPublish(this, 0);   // rot10: head 0's IOFBProbeOptions from start (the gate is on by default; startHead does head 1)
     if (!gAliasSysctl) { for (auto *o : kFbOids) sysctl_register_oid(o); gAliasSysctl = true; }
     { uint32_t cv = 0; if (PE_parse_boot_argn("phxcursor", &cv, sizeof cv) && cv != 0) gPhxCursor = 1; }
+    { uint32_t cs = 0; if (PE_parse_boot_argn("phxcursor_scale", &cs, sizeof cs) && cs <= 2) gPhxCursorScale = static_cast<int>(cs); }
     fCursorSvc = copyBringup("phx-cursor-fn");
     phxHp0Install();   // hot-plug hp0: sysctls only; the poll starts with debug.phxhotplug0 >= 1 (default 0)
     PFBLOG("panel published: %ux%u row %u at 0x%llx (vbl timer %s)", fWidth, fHeight, fRowBytes,
@@ -2317,6 +2422,7 @@ void PhxAMDFB::stop(IOService *provider)
     }
     phxHp0Remove();   // hot-plug hp0: no poll reads fMmio after this
     cursorHideIfActive();
+    if (fCursorSrcBuf) { IOFree(fCursorSrcBuf, phxcursor::kSrcBytes); fCursorSrcBuf = nullptr; }
     if (fCursorBuf) { IOFree(fCursorBuf, phxcursor::kImageBytes); fCursorBuf = nullptr; }
     OSSafeReleaseNULL(fCursorSvc);
     headsSet(0, nullptr);

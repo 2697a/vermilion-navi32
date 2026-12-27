@@ -13,7 +13,7 @@ inline bool wsIdentity(bool entitled, bool sameTask, bool scanOwner, uint32_t ui
 // invalidates uncommitted reservations even if the very same PID is re-enabled.
 // No lock is held over a VRAM clear. Only successful pool returns refund a charge.
 struct WsBudget {
-    static constexpr uint64_t limit = 512ull << 20;
+    static constexpr uint64_t limit = 1024ull << 20;
     static uint64_t read(const uint64_t &n) { return __atomic_load_n(&n, __ATOMIC_ACQUIRE); }
     static void add(uint64_t &n, uint64_t v=1) { __atomic_fetch_add(&n, v, __ATOMIC_RELAXED); }
     static bool swap(uint64_t &n, uint64_t &old, uint64_t next) {

@@ -315,6 +315,7 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     const bool idle = !vmid || waitGpuPastLast("close");
     if (lock)
         IOLockLock(lock);
+    closing = true;
     if (idle && !leaked)
         freeAll();
     else if (!idle && !leaked) {
@@ -437,7 +438,9 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     const uint64_t t1 = phxNowNs();
     reap();
     IOReturn r;
-    if (selector != PHXN_SEL_HELLO && !hello) {
+    if (closing || leaked) {
+        r = kIOReturnNotOpen;
+    } else if (selector != PHXN_SEL_HELLO && !hello) {
         r = kIOReturnNotReady;
     } else {
         switch (selector) {
@@ -607,78 +610,103 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     uint32_t domain, bits;
     uint64_t *pool;
     // b156 (thread 02 part B, M1): real VRAM for an opted-in process's NO_CPU_ACCESS BO, cleared on the GPU before the
-    // handle exists (phx_vram.cpp). Counted against the hi budget as before. Any failure: system memory as before.
+    // handle exists (phx_vram.cpp). Counted against the hi budget as before. Drop the per-client lock across the
+    // blocking GPU clear + kernel descriptor alloc so sibling WindowServer threads (SUBMIT / SCAN_PRESENT / WAITSEQ)
+    // never stall behind a VRAM clear. Any failure: system memory as before.
     if (route == phxvram::BoRoute::Private) {
-        uint32_t hv = 1;
-        while (hv < PHXN_MAX_BOS && bos[hv].md)
-            hv++;
-        const uint64_t off = hv < PHXN_MAX_BOS ? owner->vramPoolAlloc(size) : 0;
-        bool returned = !off;
-        if (off) {
-            IOBufferMemoryDescriptor *anchor = nullptr;
-            if (owner->vramClear(off, size) != kIOReturnSuccess) {
-                OSIncrementAtomic64(&gVramLeaked);   // the GPU may not have finished with the range: never handed out again
-            } else if ((anchor = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, 4096, PAGE_SIZE)) &&
-                       (!scoped || (wsCaller() && gWsPrivate.commit(ticket)))) {
+        IOLockUnlock(lock);
+        const uint64_t off = owner->vramPoolAlloc(size);
+        const IOReturn cr = off ? owner->vramClear(off, size) : kIOReturnNoMemory;
+        IOBufferMemoryDescriptor *anchor =
+            (off && cr == kIOReturnSuccess)
+                ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, 4096, PAGE_SIZE)
+                : nullptr;
+        IOLockLock(lock);
+        if (off && cr != kIOReturnSuccess) {
+            OSIncrementAtomic64(&gVramLeaked);   // the GPU may not have finished with the range: never handed out again
+            if (ticket) gWsPrivate.cancel(size, false);
+            if (closing || leaked) return kIOReturnNotOpen;
+            OSIncrementAtomic64(&gVramFallbacks);
+        } else if (off) {
+            uint32_t hv = 1;
+            while (hv < PHXN_MAX_BOS && bos[hv].md)
+                hv++;
+            if (!closing && !leaked && anchor && hv < PHXN_MAX_BOS && hiUsed + size <= kHiTotal &&
+                (!scoped || (wsCaller() && gWsPrivate.commit(ticket)))) {
                 hiUsed += size;
                 OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[1]);
                 bos[hv] = Bo{anchor, size, 4, PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED, nullptr, false};
                 bos[hv].vram = off;
                 bos[hv].wsPrivate = scoped;
                 return reply(hv);
-            } else {
-                if (anchor) anchor->release();
-                returned = owner->vramPoolFree(off, size);
             }
+            if (anchor) anchor->release();
+            const bool returned = owner->vramPoolFree(off, size);
+            if (ticket) gWsPrivate.cancel(size, returned);
+            if (closing || leaked) return kIOReturnNotOpen;
+            OSIncrementAtomic64(&gVramFallbacks);
+        } else {
+            if (ticket) gWsPrivate.cancel(size, true);
+            if (closing || leaked) return kIOReturnNotOpen;
+            OSIncrementAtomic64(&gVramFallbacks);
         }
-        if (ticket) gWsPrivate.cancel(size, returned);
-        OSIncrementAtomic64(&gVramFallbacks);
     }
     // b159: real CPU-visible VRAM inside the BAR0 window (1 GiB with the vermilion-trust-bar1g stage) for an opted-in
     // process's VRAM BO the CPU may map: cleared via WC CPU bzero (or GPU fallback), CPU-mapped write-combined through
-    // BAR0, and the kernel's own view (fence writes, IB checks) is its BAR0 address. Any failure: system memory.
+    // BAR0, and the kernel's own view (fence writes, IB checks) is its BAR0 address. Drop client lock across clear.
     uint64_t barCap = owner->vramVisTotal();
     if (gBoVram == 2 && gBoBarProcMb > 0) {
         const uint64_t procCap = static_cast<uint64_t>(gBoBarProcMb) << 20;
         if (procCap < barCap) barCap = procCap;
     }
     if (route == phxvram::BoRoute::Bar && visUsed + size <= barCap) {
-        uint32_t hv = 1;
-        while (hv < PHXN_MAX_BOS && bos[hv].md)
-            hv++;
-        const uint64_t off = hv < PHXN_MAX_BOS ? owner->vramVisAlloc(size) : 0;
+        IOLockUnlock(lock);
+        const uint64_t off = owner->vramVisAlloc(size);
+        IOMemoryDescriptor *bar = nullptr;
+        uint8_t *kv = nullptr;
+        bool cleared = false;
+        bool gpuClearFailed = false;
         if (off) {
-            IOMemoryDescriptor *bar = nullptr;
-            uint8_t *kv = owner->barKva(off);
-            if (!kv || !owner->barKva(off + size - 1)) {
-                owner->vramVisRelease(nullptr, off, size);
-            } else if ((bar = IOMemoryDescriptor::withPhysicalAddress(owner->barPhys() + off, size, kIODirectionInOut))) {
-                bool cleared = false;
-                bool gpuClearFailed = false;
-                if (gBoVramBarCpuZero && owner->vramBarClear(bar, size) == kIOReturnSuccess) {
-                    cleared = true;
-                } else if (owner->vramClear(off, size) == kIOReturnSuccess) {
-                    cleared = true;
-                } else {
-                    gpuClearFailed = true;
+            kv = owner->barKva(off);
+            if (kv && owner->barKva(off + size - 1)) {
+                bar = IOMemoryDescriptor::withPhysicalAddress(owner->barPhys() + off, size, kIODirectionInOut);
+                if (bar) {
+                    if (gBoVramBarCpuZero && owner->vramBarClear(bar, size) == kIOReturnSuccess) {
+                        cleared = true;
+                    } else if (owner->vramClear(off, size) == kIOReturnSuccess) {
+                        cleared = true;
+                    } else {
+                        gpuClearFailed = true;
+                    }
                 }
-                if (cleared) {
-                    visUsed += size;
-                    OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[0]);
-                    bos[hv] = Bo{bar, size, 4, PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED, kv, false};
-                    bos[hv].vram = off;
-                    bos[hv].visVram = true;
-                    OSIncrementAtomic64(&gVramVisBos);
-                    return reply(hv);
-                }
-                bar->release();
-                if (gpuClearFailed)
-                    OSIncrementAtomic64(&gVramLeaked);   // a failed GPU clear may still be running: never handed out again
-                else
-                    owner->vramVisRelease(nullptr, off, size);
-            } else {
-                owner->vramVisRelease(nullptr, off, size);
             }
+        }
+        IOLockLock(lock);
+        if (cleared) {
+            uint32_t hv = 1;
+            while (hv < PHXN_MAX_BOS && bos[hv].md)
+                hv++;
+            if (!closing && !leaked && hv < PHXN_MAX_BOS && visUsed + size <= barCap) {
+                visUsed += size;
+                OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[0]);
+                bos[hv] = Bo{bar, size, 4, PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED, kv, false};
+                bos[hv].vram = off;
+                bos[hv].visVram = true;
+                OSIncrementAtomic64(&gVramVisBos);
+                return reply(hv);
+            }
+            bar->release();
+            owner->vramVisRelease(nullptr, off, size);
+            if (closing || leaked) return kIOReturnNotOpen;
+        } else if (off) {
+            if (bar) bar->release();
+            if (gpuClearFailed)
+                OSIncrementAtomic64(&gVramLeaked);   // a failed GPU clear may still be running: never handed out again
+            else
+                owner->vramVisRelease(nullptr, off, size);
+            if (closing || leaked) return kIOReturnNotOpen;
+        } else if (closing || leaked) {
+            return kIOReturnNotOpen;
         }
         OSIncrementAtomic64(&gVramFallbacks);
     }

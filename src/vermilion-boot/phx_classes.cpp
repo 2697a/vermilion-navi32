@@ -644,6 +644,7 @@ private:
         return true; }
     // refused or failed GPU mappings leave VAs the GPU will fault on: say so, with the process (first 40 per client)
     int mapComplaints{0};
+    bool closing{false};     // clientClose entered: abort any BO create that dropped lock around vramClear
     bool leaked{false};      // closed while the GPU was not past its work: BOs kept (see clientClose)
     void mapComplain(const char *why, uint64_t va, uint64_t size, uint32_t op, uint32_t flags, IOReturn r) {
         if (mapComplaints++ >= 40) return;
