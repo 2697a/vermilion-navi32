@@ -9,7 +9,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/graphics/IOFramebuffer.h>
+#include <IOKit/graphics/IODisplay.h>
 #include <IOKit/graphics/IOGraphicsInterfaceTypes.h>
+#include <IOKit/i2c/IOI2CInterface.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -187,12 +189,28 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_resyncs, CTLFLAG_RD | CTLFLAG_LOCKED, &gHead
 // table IOFramebuffer sends and forwards it to PhxBringup b98+ "phxPipe2SetGamma" (MPCC_OGAM1; written only with the
 // kext's debug.phxgamma=1); Busy (a flip still latching) = retried every 4 ms by a thread call, at most 50 times per table;
 // re-sent after a head-1 mode switch and setOnline(true). Head 0 (the GOP's pipe 0) only counts: Success as before.
-static SInt64 gGamma0N, gGamma1N, gGamma1Pushes, gGamma1Busy, gGamma1Retries, gGamma1GiveUp, gGamma1Bad;
+static SInt64 gGamma0N, gGamma0Pushes, gGamma0Busy, gGamma0Retries, gGamma0GiveUp, gGamma0Bad;
+static int gGamma0Identity = -1, gGamma0LastRes = -1, gGamma0Bank = -1, gGamma0Ctl = 0;
+static char gGamma0Why[64];
+static SInt64 gI2cCalls, gI2cOk, gI2cErr;
+static int gI2cLastRc = 0, gI2cLastAddr = 0, gI2cLastSend = 0, gI2cLastReply = 0;
+static int phxfbI2cStatSysctl SYSCTL_HANDLER_ARGS;
+static int phxfb0GammaStatSysctl SYSCTL_HANDLER_ARGS;
+static SInt64 gBrightSets, gBrightWrites, gBrightWriteErrs, gBrightReads, gBrightReadErrs;
+static int gBrightAttached = 0, gBrightProbed = 0, gBrightCur = -1, gBrightMax = -1;
+static int phxfbBrightStatSysctl SYSCTL_HANDLER_ARGS;
+static SInt64 gGamma1N, gGamma1Pushes, gGamma1Busy, gGamma1Retries, gGamma1GiveUp, gGamma1Bad;
 static int gGamma1Count = 0, gGamma1Width = 0, gGamma1Sync = -1, gGamma1E255 = -1, gGamma1E255Min = 0xffff, gGamma1E255Max = 0,
            gGamma1Identity = -1, gGamma1LastRes = -1, gGamma1Bank = -1, gGamma1Ctl = 0;
 static char gGamma1Why[64];
 static int phxfb1GammaStatSysctl SYSCTL_HANDLER_ARGS;
-SYSCTL_QUAD(_debug, OID_AUTO, phxfb_gamma_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gGamma0N, "head 0: setGammaTable calls (counted only, nothing written)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_gamma_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gGamma0N, "head 0: setGammaTable calls");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb0_gamma_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, phxfb0GammaStatSysctl, "A",
+            "head 0 gamma (MPCC_OGAM0): calls, identity, pushes, retries, last result");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_i2c_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, phxfbI2cStatSysctl, "A",
+            "IOI2CInterface (DDC/CI) request telemetry on PhxAMDFB");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_bright_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, phxfbBrightStatSysctl, "A",
+            "Native macOS Control Center / System Settings DDC/CI brightness handler telemetry");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb1_gamma_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gGamma1N, "head 1: setGammaTable calls");
 SYSCTL_INT(_debug, OID_AUTO, phxfb1_gamma_e255_min, CTLFLAG_RW | CTLFLAG_LOCKED, &gGamma1E255Min, 0,
            "head 1: the lowest entry 255 (largest channel) seen; write 65535 to restart");
@@ -310,6 +328,8 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb1_modes, &sysctl__debug_phxfb1_mode, &sysctl__debug_phxfb1_nmodes,
                                               &sysctl__debug_phxfb1_switch_last, &sysctl__debug_phxfb1_switches,
                                               &sysctl__debug_phxfb1_switch_fails, &sysctl__debug_phxfb_gamma_n,
+                                              &sysctl__debug_phxfb0_gamma_stat, &sysctl__debug_phxfb_i2c_stat,
+                                              &sysctl__debug_phxfb_bright_stat,
                                               &sysctl__debug_phxfb1_gamma_n, &sysctl__debug_phxfb1_gamma_e255_min,
                                               &sysctl__debug_phxfb1_gamma_e255_max, &sysctl__debug_phxfb1_gamma_stat,
                                               &sysctl__debug_phxfb_mode, &sysctl__debug_phxfb_nmodes, &sysctl__debug_phxfb_refresh,
@@ -354,6 +374,264 @@ static const uint8_t kPhxEDID[256] = {
     0x1c, 0x00, 0x00, 0x33,
 };
 
+// b182: native macOS Control Center / System Settings brightness slider via IODisplayParameterHandler -> DDC/CI VCP 0x10.
+// Attached as a child of PhxAMDFB with IOMatchCategory = "IODisplayParameters" before IOFramebuffer::start(), so
+// AppleDisplay::start() -> searchParameterHandlers() automatically discovers it and publishes IODisplayParameters.brightness.
+static uint8_t phxDdcciChecksum(uint8_t seed, const uint8_t *buf, unsigned n) {
+    uint8_t c = seed;
+    for (unsigned i = 0; i < n; i++) c ^= buf[i];
+    return c;
+}
+
+static bool phxDdcReadVcp10(IOService *ddcSvc, uint32_t src, uint32_t *curOut, uint32_t *maxOut) {
+    if (!ddcSvc) return false;
+    for (unsigned tries = 0; tries < 3; tries++) {
+        phx_ddc_xfer x = {};
+        x.version = PHX_DDC_XFER_ABI_VERSION;
+        x.src = src;
+        x.addr7 = phxddc::kAddrDdcCi;
+        x.flags = phxddc::kDdcFlagDdcciReply;
+        x.delayUs = 40000;   // 40 ms VESA DDC/CI turnaround
+        x.sendBuf[0] = 0x51;
+        x.sendBuf[1] = 0x82;
+        x.sendBuf[2] = 0x01;   // Get VCP Feature
+        x.sendBuf[3] = 0x10;   // Luminance (Brightness)
+        x.sendBuf[4] = phxDdcciChecksum(0x6E, x.sendBuf, 4);
+        x.sendLen = 5;
+        x.replyCap = 12;
+        const IOReturn pr = ddcSvc->callPlatformFunction("phxDdcXfer", true, &x, nullptr, nullptr, nullptr);
+        if (pr == kIOReturnSuccess && x.rc == phxddc::kOk && x.replyGot >= 11 &&
+            x.replyBuf[0] == 0x6E && (x.replyBuf[1] & 0x7Fu) >= 8 &&
+            x.replyBuf[2] == 0x02 && x.replyBuf[3] == 0x00 && x.replyBuf[4] == 0x10 &&
+            phxDdcciChecksum(0x50, x.replyBuf, 10) == x.replyBuf[10]) {
+            const uint32_t maxV = ((uint32_t)x.replyBuf[6] << 8) | x.replyBuf[7];
+            uint32_t curV = ((uint32_t)x.replyBuf[8] << 8) | x.replyBuf[9];
+            if (maxV > 0 && maxV <= 65535u) {
+                if (curV > maxV) curV = maxV;
+                if (curOut) *curOut = curV;
+                if (maxOut) *maxOut = maxV;
+                OSAddAtomic64(1, &gBrightReads);
+                return true;
+            }
+        }
+        IOSleep(30);
+    }
+    OSAddAtomic64(1, &gBrightReadErrs);
+    return false;
+}
+
+static bool phxDdcWriteVcp10(IOService *ddcSvc, uint32_t src, uint32_t val) {
+    if (!ddcSvc) return false;
+    phx_ddc_xfer x = {};
+    x.version = PHX_DDC_XFER_ABI_VERSION;
+    x.src = src;
+    x.addr7 = phxddc::kAddrDdcCi;
+    x.flags = 0;
+    x.delayUs = 0;
+    x.sendBuf[0] = 0x51;
+    x.sendBuf[1] = 0x84;
+    x.sendBuf[2] = 0x03;   // Set VCP Feature
+    x.sendBuf[3] = 0x10;   // Luminance (Brightness)
+    x.sendBuf[4] = static_cast<uint8_t>((val >> 8) & 0xFFu);
+    x.sendBuf[5] = static_cast<uint8_t>(val & 0xFFu);
+    x.sendBuf[6] = phxDdcciChecksum(0x6E, x.sendBuf, 6);
+    x.sendLen = 7;
+    x.replyCap = 0;
+    const IOReturn pr = ddcSvc->callPlatformFunction("phxDdcXfer", true, &x, nullptr, nullptr, nullptr);
+    if (pr == kIOReturnSuccess && x.rc == phxddc::kOk) {
+        OSAddAtomic64(1, &gBrightWrites);
+        return true;
+    }
+    OSAddAtomic64(1, &gBrightWriteErrs);
+    return false;
+}
+
+class PhxDisplayBrightness : public IODisplayParameterHandler {
+    OSDeclareDefaultStructors(PhxDisplayBrightness)
+    IOService *fDdcSvc = nullptr;
+    IODisplay *fDisplay = nullptr;
+    uint32_t fSrc = 0;
+    unsigned fHead = 0;
+    uint32_t fMax = 100, fCur = 50, fTarget = 50;
+    bool fProbed = false, fDirty = false;
+    volatile bool fStopping = false;
+    IOLock *fLock = nullptr;
+    thread_call_t fWork = nullptr;
+    uint64_t fLastSendAbs = 0;
+
+    static void workFire(thread_call_param_t p0, thread_call_param_t) {
+        PhxDisplayBrightness *me = static_cast<PhxDisplayBrightness *>(p0);
+        if (!me || !me->fLock) return;
+        IOLockLock(me->fLock);
+        if (!me->fStopping && me->fDirty && me->fDdcSvc) {
+            const uint32_t val = me->fTarget;
+            me->fDirty = false;
+            IOService *svc = me->fDdcSvc;
+            svc->retain();
+            const uint32_t src = me->fSrc;
+            IOLockUnlock(me->fLock);
+            phxDdcWriteVcp10(svc, src, val);
+            svc->release();
+            IOLockLock(me->fLock);
+            me->fLastSendAbs = mach_absolute_time();
+            if (me->fDirty && !me->fStopping && me->fWork) {
+                uint64_t dl = 0;
+                clock_interval_to_deadline(25, kMillisecondScale, &dl);
+                thread_call_enter_delayed(me->fWork, dl);
+            }
+        }
+        IOLockUnlock(me->fLock);
+    }
+
+public:
+    static PhxDisplayBrightness *withDdc(IOService *ddcSvc, uint32_t src, unsigned head) {
+        if (!ddcSvc) return nullptr;
+        PhxDisplayBrightness *h = OSTypeAlloc(PhxDisplayBrightness);
+        if (!h) return nullptr;
+        if (!h->init()) { h->release(); return nullptr; }
+        h->fDdcSvc = ddcSvc;
+        h->fDdcSvc->retain();
+        h->fSrc = src;
+        h->fHead = head;
+        h->fLock = IOLockAlloc();
+        h->fWork = thread_call_allocate(workFire, h);
+        if (!h->fLock || !h->fWork) { h->release(); return nullptr; }
+        return h;
+    }
+
+    bool setDisplay(IODisplay *display) override {
+        if (!display || fStopping || !fDdcSvc) return false;
+        fDisplay = display;
+        uint32_t cur = 50, maxV = 100;
+        const bool ok = phxDdcReadVcp10(fDdcSvc, fSrc, &cur, &maxV);
+        if (fLock) IOLockLock(fLock);
+        fProbed = ok;
+        fMax = ok ? maxV : 100u;
+        fCur = ok ? cur : 50u;
+        fTarget = fCur;
+        if (fHead == 0) {
+            gBrightAttached = 1;
+            gBrightProbed = ok ? 1 : 0;
+            gBrightCur = (int)fCur;
+            gBrightMax = (int)fMax;
+        }
+        if (fLock) IOLockUnlock(fLock);
+
+        OSDictionary *params = nullptr;
+        if (OSDictionary *orig = OSDynamicCast(OSDictionary, display->getProperty(gIODisplayParametersKey)))
+            params = OSDictionary::withDictionary(orig);
+        if (!params) params = OSDictionary::withCapacity(4);
+        if (!params) return false;
+        IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, (SInt32)fMax);
+        IODisplay::setParameter(params, gIODisplayBrightnessKey, (SInt32)fCur);
+        IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, (SInt32)fMax);
+        IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, (SInt32)fCur);
+        IODisplay::addParameter(params, gIODisplayParametersCommitKey, 0, 1);
+        display->setProperty(gIODisplayParametersKey, params);
+        params->release();
+        // macOS CoreBrightness (DSIICDeviceNew -> setEDMStatus) inspects AppleDisplay's
+        // "IODisplayCapabilityString" (must be OSData / CFData containing "model(EDM)")
+        // to distinguish an external DDC/CI display (EDM) from an internal eDP panel.
+        // Without "model(EDM)", DSDeviceSetFloatReport/GetFloatReport route only to
+        // CoreDisplay (IOBacklight) and never call IODisplaySetIntegerParameter.
+        static const char kEdmCap[] = "(prot(monitor)type(lcd)model(EDM)cmds(01 02 03 07 0C E3 F3)vcp(10)mswhql(1)mccs_ver(2.2))";
+        if (OSData *cap = OSData::withBytes(kEdmCap, sizeof(kEdmCap) - 1)) {
+            display->setProperty("IODisplayCapabilityString", cap);
+            cap->release();
+        }
+        PFBLOG("brightness: head %u attached to AppleDisplay (probed=%d, cur=%u, max=%u, src=0x%x)",
+               fHead, (int)ok, fCur, fMax, fSrc);
+        return true;
+    }
+
+    bool doIntegerSet(OSDictionary *params, const OSSymbol *paramName, UInt32 value) override {
+        if (fStopping || !paramName) return false;
+        if (paramName == gIODisplayParametersCommitKey) return true;
+        if (paramName != gIODisplayBrightnessKey && paramName != gIODisplayLinearBrightnessKey) return false;
+        OSAddAtomic64(1, &gBrightSets);
+        const uint32_t v = value > fMax ? fMax : value;
+        if (params) {
+            IODisplay::setParameter(params, gIODisplayBrightnessKey, (SInt32)v);
+            IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, (SInt32)v);
+        }
+        if (fLock) {
+            IOLockLock(fLock);
+            fCur = v;
+            fTarget = v;
+            fDirty = true;
+            if (fHead == 0) gBrightCur = (int)v;
+            if (!fStopping && fWork) {
+                uint64_t paceAbs = 0;
+                nanoseconds_to_absolutetime(25000000ull, &paceAbs);
+                const uint64_t now = mach_absolute_time();
+                if (!fLastSendAbs || now >= fLastSendAbs + paceAbs)
+                    thread_call_enter(fWork);
+                else
+                    thread_call_enter_delayed(fWork, fLastSendAbs + paceAbs);
+            }
+            IOLockUnlock(fLock);
+        }
+        return true;
+    }
+
+    bool doDataSet(const OSSymbol * /*paramName*/, OSData * /*value*/) override { return false; }
+
+    bool doUpdate(void) override {
+        if (fStopping || !fDdcSvc || !fDisplay || !fLock) return false;
+        IOLockLock(fLock);
+        const bool busy = fDirty;
+        IOLockUnlock(fLock);
+        if (busy) return true;
+        uint32_t cur = 0, maxV = 0;
+        if (!phxDdcReadVcp10(fDdcSvc, fSrc, &cur, &maxV)) return true;
+        IOLockLock(fLock);
+        fProbed = true; fCur = cur; fMax = maxV;
+        if (fHead == 0) { gBrightProbed = 1; gBrightCur = (int)cur; gBrightMax = (int)maxV; }
+        IOLockUnlock(fLock);
+        if (OSDictionary *orig = OSDynamicCast(OSDictionary, fDisplay->getProperty(gIODisplayParametersKey))) {
+            if (OSDictionary *params = OSDictionary::withDictionary(orig)) {
+                IODisplay::addParameter(params, gIODisplayBrightnessKey, 0, (SInt32)maxV);
+                IODisplay::setParameter(params, gIODisplayBrightnessKey, (SInt32)cur);
+                IODisplay::addParameter(params, gIODisplayLinearBrightnessKey, 0, (SInt32)maxV);
+                IODisplay::setParameter(params, gIODisplayLinearBrightnessKey, (SInt32)cur);
+                fDisplay->setProperty(gIODisplayParametersKey, params);
+                params->release();
+            }
+        }
+        return true;
+    }
+
+    void shutdown() {
+        fStopping = true;
+        fDisplay = nullptr;
+        if (fWork) {
+            thread_call_cancel(fWork);
+            while (!thread_call_free(fWork)) { thread_call_cancel(fWork); IOSleep(5); }
+            fWork = nullptr;
+        }
+        if (fLock) {
+            IOLockLock(fLock);
+            OSSafeReleaseNULL(fDdcSvc);
+            IOLockUnlock(fLock);
+        } else {
+            OSSafeReleaseNULL(fDdcSvc);
+        }
+    }
+
+    void stop(IOService *provider) override {
+        shutdown();
+        IODisplayParameterHandler::stop(provider);
+    }
+
+    void free() override {
+        shutdown();
+        if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+        IODisplayParameterHandler::free();
+    }
+};
+
+OSDefineMetaClassAndStructors(PhxDisplayBrightness, IODisplayParameterHandler)
+
 class PhxAMDFB : public IOFramebuffer {
     OSDeclareDefaultStructors(PhxAMDFB)
     IOPCIDevice *fPCI = nullptr;
@@ -364,6 +642,9 @@ class PhxAMDFB : public IOFramebuffer {
     uint8_t fEdid[256] = {};
     uint16_t fImgWmm = 0, fImgHmm = 0;   // the panel's image size from fEdid (phxhead::edidImageMm), every mode's imageWidth / Height
     uint32_t fEdidLen = 0;
+    uint32_t fEdidSrc = 0;   // b182: resolved DDC source (0x10..0x14 DC_I2C, 0x20..0x24 DP AUX) from loadEdid()
+    IOService *fDdcSvc = nullptr;   // b182: PhxBringup ("phx-ddc-fn") for IOI2CInterface / doI2CRequest, retained
+    PhxDisplayBrightness *fBright = nullptr;   // b182: native macOS Control Center brightness slider -> DDC/CI VCP 0x10
     IOMemoryMap *fSurfMap = nullptr;   // write-combined CPU view of the scan-out surface through the BAR
     // The same surface through its system-RAM address: the 780M's VRAM is a carve-out of system memory, and amdgpu maps
     // it there on APUs rather than through the BAR. Through the BAR a 2560x1600 frame took ~110 ms to copy (~7 fps, the
@@ -1169,6 +1450,7 @@ public:
         const bool aoc = phxhead::fallbackForHead(fHead, phxddc::validSource(src), src) == phxhead::kFallbackAoc;
         const uint8_t *fallback = aoc ? phxhead::kAocEdid : kPhxEDID;
         fEdidLen = (uint32_t)phxedid::choose(why, live, len, fallback, aoc ? sizeof phxhead::kAocEdid : sizeof kPhxEDID, fEdid, &why);
+        fEdidSrc = src;
         if (second) { gHead1EdidSrc = phxddc::validSource(src) ? (int)src : -1; gHead1EdidWhy = why; }
         if (OSData *d = OSData::withBytes(fEdid, fEdidLen)) { setProperty("phx-edid", d); d->release(); }
         phxhead::edidImageMm(fEdid, fEdidLen, &fImgWmm, &fImgHmm);
@@ -1195,6 +1477,120 @@ public:
         *length = want;
         PFBLOG("getDDCBlock %u -> %llu bytes%s", (unsigned)blockNumber, (unsigned long long)want, fl ? " (VRR floor in the minimum rate)" : "");
         return kIOReturnSuccess;
+    }
+    // b182: publish IOFBI2CInterfaceInfo before IOFramebuffer::start() so IOGraphicsFamily creates an
+    // IOFramebufferI2CInterface child nub and routes MonitorControl / BetterDisplay / Lunar IOI2CSendRequest()
+    // calls into PhxAMDFB::doI2CRequest().
+    void publishI2CInfo() {
+        if (!fDdcSvc) return;
+        OSDictionary *info = OSDictionary::withCapacity(4);
+        OSArray *arr = OSArray::withCapacity(1);
+        if (info && arr) {
+            const uint32_t busType = (fEdidSrc & 0xF0u) == 0x20u ? kIOI2CBusTypeDisplayPort : kIOI2CBusTypeI2C;
+            const uint32_t txnTypes = (1u << kIOI2CNoTransactionType) | (1u << kIOI2CSimpleTransactionType) |
+                                      (1u << kIOI2CDDCciReplyTransactionType) | (1u << kIOI2CCombinedTransactionType);
+            if (OSNumber *n = OSNumber::withNumber(busType, 32)) { info->setObject(kIOI2CBusTypeKey, n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber(txnTypes, 32)) { info->setObject(kIOI2CTransactionTypesKey, n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber((uint32_t)kIOI2CUseSubAddressCommFlag, 32)) { info->setObject(kIOI2CSupportedCommFlagsKey, n); n->release(); }
+            if (OSNumber *n = OSNumber::withNumber((unsigned long long)fHead, 64)) { info->setObject(kIOI2CInterfaceIDKey, n); n->release(); }
+            arr->setObject(info);
+            setProperty(kIOFBI2CInterfaceInfoKey, arr);
+            PFBLOG("i2c: published IOFBI2CInterfaceInfo on head %u (busType=%u src=0x%x txns=0x%x)", fHead, busType, fEdidSrc, txnTypes);
+        }
+        OSSafeReleaseNULL(info);
+        OSSafeReleaseNULL(arr);
+    }
+    IOReturn doI2CRequest(UInt32 bus, IOI2CBusTiming * /*timing*/, IOI2CRequest *request) override {
+        if (!request) return kIOReturnBadArgument;
+        OSAddAtomic64(1, &gI2cCalls);
+        auto finish = [&](IOReturn res) -> IOReturn {
+            request->result = res;
+            if (res == kIOReturnSuccess) OSAddAtomic64(1, &gI2cOk);
+            else OSAddAtomic64(1, &gI2cErr);
+            if (request->completion) request->completion(request);
+            return kIOReturnSuccess;
+        };
+        if (bus != 0) return finish(kIOReturnBadArgument);
+        if (!fDdcSvc || fStopping) return finish(kIOReturnNotReady);
+        const IOOptionBits st = request->sendTransactionType;
+        const IOOptionBits rt = request->replyTransactionType;
+        const bool sendOk = st == kIOI2CNoTransactionType || st == kIOI2CSimpleTransactionType || st == kIOI2CCombinedTransactionType;
+        const bool replyOk = rt == kIOI2CNoTransactionType || rt == kIOI2CSimpleTransactionType ||
+                             rt == kIOI2CDDCciReplyTransactionType || rt == kIOI2CCombinedTransactionType;
+        if (!sendOk || !replyOk) return finish(kIOReturnUnsupportedMode);
+        if (st == kIOI2CNoTransactionType && rt == kIOI2CNoTransactionType) return finish(kIOReturnSuccess);
+        phx_ddc_xfer x = {};
+        x.version = PHX_DDC_XFER_ABI_VERSION;
+        x.src = phxddc::validSource(fEdidSrc) ? fEdidSrc : (fHead ? phxddc::kSrcOther : phxddc::kSrcAuto);
+        const bool useSub = (request->commFlags & kIOI2CUseSubAddressCommFlag) != 0;
+        bool hasAddr = false;
+        if (st != kIOI2CNoTransactionType) {
+            x.addr7 = static_cast<uint8_t>((request->sendAddress >> 1) & 0x7Fu);
+            hasAddr = true;
+            uint32_t pos = 0;
+            if (useSub) x.sendBuf[pos++] = request->sendSubAddress;
+            if (request->sendBytes > 0) {
+                if (!request->sendBuffer || pos + request->sendBytes > sizeof(x.sendBuf)) return finish(kIOReturnBadArgument);
+                memcpy(x.sendBuf + pos, reinterpret_cast<const void *>(request->sendBuffer), request->sendBytes);
+                pos += request->sendBytes;
+            }
+            if (!pos) return finish(kIOReturnBadArgument);
+            x.sendLen = pos;
+        }
+        if (rt != kIOI2CNoTransactionType) {
+            const uint8_t rAddr7 = static_cast<uint8_t>((request->replyAddress >> 1) & 0x7Fu);
+            if (!hasAddr) {
+                x.addr7 = rAddr7;
+                if (useSub) {
+                    x.sendBuf[0] = request->replySubAddress;
+                    x.sendLen = 1;
+                    x.flags |= phxddc::kDdcFlagCombined;
+                }
+            } else if (rAddr7 != x.addr7) {
+                return finish(kIOReturnUnsupportedMode);
+            }
+            if (!request->replyBytes || request->replyBytes > sizeof(x.replyBuf) || !request->replyBuffer)
+                return finish(kIOReturnBadArgument);
+            x.replyCap = request->replyBytes;
+            if (rt == kIOI2CDDCciReplyTransactionType) x.flags |= phxddc::kDdcFlagDdcciReply;
+        }
+        if (request->minReplyDelay) {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(request->minReplyDelay, &ns);
+            const uint64_t us = (ns + 999ull) / 1000ull;
+            x.delayUs = us > 250000ull ? 250000u : static_cast<uint32_t>(us);
+        }
+        if ((st == kIOI2CCombinedTransactionType || rt == kIOI2CCombinedTransactionType) && x.sendLen && x.replyCap && !x.delayUs)
+            x.flags |= phxddc::kDdcFlagCombined;
+        const IOReturn pr = fDdcSvc->callPlatformFunction("phxDdcXfer", true, &x, nullptr, nullptr, nullptr);
+        gI2cLastAddr = x.addr7; gI2cLastSend = (int)x.sendLen; gI2cLastReply = (int)x.replyGot; gI2cLastRc = x.rc;
+        if (pr != kIOReturnSuccess) {
+            if (rt != kIOI2CNoTransactionType) request->replyBytes = 0;
+            return finish(pr);
+        }
+        if (x.rc == phxddc::kOk) {
+            if (rt != kIOI2CNoTransactionType) {
+                const uint32_t n = x.replyGot <= request->replyBytes ? x.replyGot : request->replyBytes;
+                if (n) memcpy(reinterpret_cast<void *>(request->replyBuffer), x.replyBuf, n);
+                request->replyBytes = n;
+            }
+            return finish(kIOReturnSuccess);
+        }
+        if (rt != kIOI2CNoTransactionType) request->replyBytes = 0;
+        switch (x.rc) {
+        case phxddc::kErrNack:
+        case phxddc::kErrHpd:
+        case phxddc::kErrRefused:
+            return finish(kIOReturnNoDevice);
+        case phxddc::kErrTimeout:
+        case phxddc::kErrDefer:
+            return finish(kIOReturnTimeout);
+        case phxddc::kErrBusy:
+        case phxddc::kErrNotGranted:
+            return finish(kIOReturnBusy);
+        default:
+            return finish(kIOReturnIOError);
+        }
     }
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
         if (type == kIOFBVBLInterruptType) {
@@ -1790,6 +2186,29 @@ bool PhxAMDFB::start(IOService *provider)
     setProperty("IOFBDependentID", 0x50485846ull << 32 | 1, 64);   // 'PHXF'
     setProperty("IOFBDependentIndex", 0ull, 32);
     loadEdid();   // before IOFramebuffer::start, so the first getDDCBlock already serves the chosen EDID
+    fDdcSvc = copyBringup("phx-ddc-fn");   // b182: DDC/CI over DP AUX / DC_I2C
+    publishI2CInfo();                      // before IOFramebuffer::start so IOGraphicsFamily creates IOFramebufferI2CInterface
+    {
+        char boff[8];
+        if (fDdcSvc && !PE_parse_boot_argn("-phxbrightoff", boff, sizeof boff)) {
+            if ((fBright = PhxDisplayBrightness::withDdc(fDdcSvc, phxddc::validSource(fEdidSrc) ? fEdidSrc : phxddc::kSrcAuto, 0))) {
+                fBright->setProperty(kIOMatchCategoryKey, const_cast<OSSymbol *>(gIODisplayParametersKey));
+                if (fBright->attach(this)) {
+                    fBright->start(this);
+                    fBright->registerService();
+                } else {
+                    OSSafeReleaseNULL(fBright);
+                }
+            }
+        }
+    }
+    fGammaSvc = copyBringup("phx-pipe0-gamma-fn");   // b182: MPCC_OGAM0 hardware gamma (Night Shift, ColorSync)
+    if (fGammaSvc) {
+        setProperty(kIOFBGammaCountKey, (unsigned long long)phxgamma::kN, 32);
+        setProperty(kIOFBGammaWidthKey, 16ull, 32);
+        fGammaLock = IOLockAlloc();
+        fGammaRetry = thread_call_allocate(gammaRetryFire, this);
+    }
     fNModes = 0; gHead0NModes = 0; gHead0Mode = 0;
     bool hdrFn = false;   // PhxBringup's replay set has the HDR modes (b145+, read below)
     if (IOService *b = copyBringup("phx-pipe0-mode-fn")) {   // AOC at 144: the list must be complete before IOFramebuffer::start's first query (R0 D1)
@@ -1889,7 +2308,15 @@ bool PhxAMDFB::start(IOService *provider)
                    er.minHKHz, er.maxHKHz, er.maxPclkMHz, tr.supportedSyncFlags);
         } else PFBLOG("vrr: the EDID has no range limits descriptor: nothing published");
     }
-    if (!IOFramebuffer::start(provider)) { OSSafeReleaseNULL(fSurfMap); return false; }
+    if (!IOFramebuffer::start(provider)) {
+        if (fBright) { fBright->shutdown(); fBright->detach(this); OSSafeReleaseNULL(fBright); }
+        OSSafeReleaseNULL(fDdcSvc);
+        if (fGammaRetry) { thread_call_free(fGammaRetry); fGammaRetry = nullptr; }
+        OSSafeReleaseNULL(fGammaSvc);
+        if (fGammaLock) { IOLockFree(fGammaLock); fGammaLock = nullptr; }
+        OSSafeReleaseNULL(fSurfMap);
+        return false;
+    }
     fVa = IORangeAllocator::withRange(kVaSize - 1, PAGE_SIZE, 0, IORangeAllocator::kLocking);
     poolInit();
     setProperty("built-in", kOSBooleanTrue);
@@ -1980,6 +2407,8 @@ bool PhxAMDFB::startHead(IOService *provider, unsigned head)
     setProperty("IOFBDependentIndex", (unsigned long long)head, 32);
     fOnline = true; gHead1Online = 1;
     loadEdid();
+    fDdcSvc = copyBringup("phx-ddc-fn");   // b182: DDC/CI for head 1 too
+    publishI2CInfo();
     fNModes = 0; gHead1NModes = 0; gHead1Mode = 0;
     if (gHead1Modes) {   // the list must be complete before IOFramebuffer::start's first query (R0 D1)
         measureRefresh();
@@ -1994,7 +2423,7 @@ bool PhxAMDFB::startHead(IOService *provider, unsigned head)
     fGammaLock = IOLockAlloc();
     fGammaRetry = thread_call_allocate(gammaRetryFire, this);
     if (!IOFramebuffer::start(provider)) {
-        gHead1State = -6; gHead1Online = 0; OSSafeReleaseNULL(fSurfMap);
+        gHead1State = -6; gHead1Online = 0; OSSafeReleaseNULL(fDdcSvc); OSSafeReleaseNULL(fSurfMap);
         if (fGammaRetry) { thread_call_free(fGammaRetry); fGammaRetry = nullptr; }
         if (fGammaLock) { IOLockFree(fGammaLock); fGammaLock = nullptr; }
         return false;
@@ -2041,25 +2470,31 @@ void PhxAMDFB::setOnline(bool on)
 }
 
 // Gamma. Both setGammaTable overrides land here (IOFramebuffer's gate, WindowServer's thread or IOFB's work loop; never the
-// VBL tick). Head 0: counted, Success as before (its pipe is the GOP's; MPCC_OGAM0 stays outside every allow-list).
+// VBL tick). b182: head 0 forwards to PhxBringup "phxPipe0SetGamma" (MPCC_OGAM0, Night Shift / ColorSync) when
+// phx-pipe0-gamma-fn is present; head 1 forwards to "phxPipe2SetGamma" (MPCC_OGAM1).
 IOReturn PhxAMDFB::gammaSet(UInt32 channels, UInt32 count, UInt32 width, void *data, bool sync)
 {
-    if (fHead == 0) { OSAddAtomic64(1, &gGamma0N); return kIOReturnSuccess; }
-    OSAddAtomic64(1, &gGamma1N);
+    if (fHead == 0) OSAddAtomic64(1, &gGamma0N);
+    else OSAddAtomic64(1, &gGamma1N);
     if (!fGammaLock) return kIOReturnSuccess;
     IOLockLock(fGammaLock);
     if (!phxgamma::resample(data, channels, count, width, fGamma)) {
-        gGamma1Bad++;
+        if (fHead == 0) gGamma0Bad++; else gGamma1Bad++;
         IOLockUnlock(fGammaLock);
         return kIOReturnBadArgument;
     }
-    gGamma1Count = (int)count; gGamma1Width = (int)width; gGamma1Sync = sync ? 1 : 0;
-    const int e = fGamma[0][255] > fGamma[1][255] ? (fGamma[0][255] > fGamma[2][255] ? fGamma[0][255] : fGamma[2][255])
-                                                  : (fGamma[1][255] > fGamma[2][255] ? fGamma[1][255] : fGamma[2][255]);
-    gGamma1E255 = e;
-    if (e < gGamma1E255Min) gGamma1E255Min = e;
-    if (e > gGamma1E255Max) gGamma1E255Max = e;
-    gGamma1Identity = phxgamma::isIdentity(fGamma) ? 1 : 0;
+    const int isId = phxgamma::isIdentity(fGamma) ? 1 : 0;
+    if (fHead == 0) {
+        gGamma0Identity = isId;
+    } else {
+        gGamma1Count = (int)count; gGamma1Width = (int)width; gGamma1Sync = sync ? 1 : 0;
+        const int e = fGamma[0][255] > fGamma[1][255] ? (fGamma[0][255] > fGamma[2][255] ? fGamma[0][255] : fGamma[2][255])
+                                                      : (fGamma[1][255] > fGamma[2][255] ? fGamma[1][255] : fGamma[2][255]);
+        gGamma1E255 = e;
+        if (e < gGamma1E255Min) gGamma1E255Min = e;
+        if (e > gGamma1E255Max) gGamma1E255Max = e;
+        gGamma1Identity = isId;
+    }
     fGammaValid = true; fGammaDirty = true; fGammaTries = 0;
     gammaPushLocked();
     IOLockUnlock(fGammaLock);
@@ -2070,27 +2505,44 @@ IOReturn PhxAMDFB::gammaSet(UInt32 channels, UInt32 count, UInt32 width, void *d
 void PhxAMDFB::gammaPushLocked()
 {
     if (!fGammaValid || !fGammaDirty || fStopping) return;
+    const bool h0 = (fHead == 0);
+    const char *prop = h0 ? "phx-pipe0-gamma-fn" : "phx-pipe2-gamma-fn";
+    const char *fn   = h0 ? "phxPipe0SetGamma"   : "phxPipe2SetGamma";
     if (!fGammaSvc && fPCI) {
         if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
             while (OSObject *o = it->getNextObject()) {
                 IOService *sv = OSDynamicCast(IOService, o);
-                if (sv && sv->getProperty("phx-pipe2-gamma-fn") == kOSBooleanTrue) { fGammaSvc = sv; fGammaSvc->retain(); break; }
+                if (sv && sv->getProperty(prop) == kOSBooleanTrue) { fGammaSvc = sv; fGammaSvc->retain(); break; }
             }
             it->release();
         }
     }
-    if (!fGammaSvc) { fGammaDirty = false; gGamma1LastRes = -2; strlcpy(gGamma1Why, "no PhxBringup b98+", sizeof gGamma1Why); return; }
+    if (!fGammaSvc) {
+        fGammaDirty = false;
+        if (h0) { gGamma0LastRes = -2; strlcpy(gGamma0Why, "no PhxBringup b182+", sizeof gGamma0Why); }
+        else    { gGamma1LastRes = -2; strlcpy(gGamma1Why, "no PhxBringup b98+", sizeof gGamma1Why); }
+        return;
+    }
     fGammaReq.version = PHX_PIPE2_GAMMA_VERSION; fGammaReq.mode = phxgamma::kModeAuto;
     memcpy(fGammaReq.table, fGamma, sizeof fGammaReq.table);
     fGammaReq.result = -1; fGammaReq.why[0] = 0;
-    gGamma1Pushes++;
-    const IOReturn r = fGammaSvc->callPlatformFunction("phxPipe2SetGamma", false, &fGammaReq, nullptr, nullptr, nullptr);
-    gGamma1LastRes = r == kIOReturnSuccess || r == kIOReturnBusy ? fGammaReq.result : -3;
-    gGamma1Bank = (int)fGammaReq.bank; gGamma1Ctl = (int)fGammaReq.control;
-    strlcpy(gGamma1Why, fGammaReq.why, sizeof gGamma1Why);
+    if (h0) gGamma0Pushes++; else gGamma1Pushes++;
+    const IOReturn r = fGammaSvc->callPlatformFunction(fn, false, &fGammaReq, nullptr, nullptr, nullptr);
+    const int lr = (r == kIOReturnSuccess || r == kIOReturnBusy) ? fGammaReq.result : -3;
+    if (h0) {
+        gGamma0LastRes = lr; gGamma0Bank = (int)fGammaReq.bank; gGamma0Ctl = (int)fGammaReq.control;
+        strlcpy(gGamma0Why, fGammaReq.why, sizeof gGamma0Why);
+    } else {
+        gGamma1LastRes = lr; gGamma1Bank = (int)fGammaReq.bank; gGamma1Ctl = (int)fGammaReq.control;
+        strlcpy(gGamma1Why, fGammaReq.why, sizeof gGamma1Why);
+    }
     if (r != kIOReturnBusy) { fGammaDirty = false; return; }
-    gGamma1Busy++;
-    if (fGammaTries >= kGammaMaxTries || !fGammaRetry) { gGamma1GiveUp++; fGammaDirty = false; return; }
+    if (h0) gGamma0Busy++; else gGamma1Busy++;
+    if (fGammaTries >= kGammaMaxTries || !fGammaRetry) {
+        if (h0) gGamma0GiveUp++; else gGamma1GiveUp++;
+        fGammaDirty = false;
+        return;
+    }
     fGammaTries++;
     uint64_t d; clock_interval_to_deadline(kGammaRetryUs, kMicrosecondScale, &d);
     thread_call_enter_delayed(fGammaRetry, d);
@@ -2101,17 +2553,52 @@ void PhxAMDFB::gammaRetryFire(thread_call_param_t p0, thread_call_param_t)
     PhxAMDFB *me = (PhxAMDFB *)p0;
     if (!me || me->fStopping || !me->fGammaLock) return;
     IOLockLock(me->fGammaLock);
-    if (me->fGammaDirty) { gGamma1Retries++; me->gammaPushLocked(); }
+    if (me->fGammaDirty) {
+        if (me->fHead == 0) gGamma0Retries++; else gGamma1Retries++;
+        me->gammaPushLocked();
+    }
     IOLockUnlock(me->fGammaLock);
 }
 
-// After a relight (mode switch) or a reconnect: the cached table again (the OGAM bank state across a relight is the T2 question).
+// After a relight (mode switch) or a reconnect: the cached table again.
 void PhxAMDFB::gammaReapply()
 {
-    if (fHead == 0 || !fGammaLock) return;
+    if (!fGammaLock) return;
     IOLockLock(fGammaLock);
     if (fGammaValid) { fGammaDirty = true; fGammaTries = 0; gammaPushLocked(); }
     IOLockUnlock(fGammaLock);
+}
+
+static int phxfb0GammaStatSysctl SYSCTL_HANDLER_ARGS
+{
+    char b[320];
+    int len = snprintf(b, sizeof b, "n=%lld bad=%lld identity=%d pushes=%lld busy=%lld retries=%lld giveup=%lld last=%d bank=%d ctl=0x%x why=%s",
+                       gGamma0N, gGamma0Bad, gGamma0Identity, gGamma0Pushes, gGamma0Busy, gGamma0Retries, gGamma0GiveUp,
+                       gGamma0LastRes, gGamma0Bank, gGamma0Ctl, gGamma0Why);
+    if (len < 0) len = 0;
+    if (len > (int)sizeof b - 1) len = sizeof b - 1;
+    return SYSCTL_OUT(req, b, (size_t)len + 1);
+}
+
+static int phxfbI2cStatSysctl SYSCTL_HANDLER_ARGS
+{
+    char b[256];
+    int len = snprintf(b, sizeof b, "calls=%lld ok=%lld err=%lld last_addr7=0x%02x send=%d reply=%d rc=%d",
+                       gI2cCalls, gI2cOk, gI2cErr, gI2cLastAddr, gI2cLastSend, gI2cLastReply, gI2cLastRc);
+    if (len < 0) len = 0;
+    if (len > (int)sizeof b - 1) len = sizeof b - 1;
+    return SYSCTL_OUT(req, b, (size_t)len + 1);
+}
+
+static int phxfbBrightStatSysctl SYSCTL_HANDLER_ARGS
+{
+    char b[256];
+    int len = snprintf(b, sizeof b, "attached=%d probed=%d cur=%d max=%d sets=%lld writes=%lld werr=%lld reads=%lld rerr=%lld",
+                       gBrightAttached, gBrightProbed, gBrightCur, gBrightMax, gBrightSets,
+                       gBrightWrites, gBrightWriteErrs, gBrightReads, gBrightReadErrs);
+    if (len < 0) len = 0;
+    if (len > (int)sizeof b - 1) len = sizeof b - 1;
+    return SYSCTL_OUT(req, b, (size_t)len + 1);
 }
 
 static int phxfb1GammaStatSysctl SYSCTL_HANDLER_ARGS
@@ -2361,6 +2848,7 @@ IOReturn PhxAMDFB::switchHead0Mode(IODisplayModeID id)
         sf->release();
     }
     if (flips && act != phxhead::kActDark) flipEnable(1);
+    if (act == phxhead::kActDone) gammaReapply();
     PFBLOG("head 0 switch to id %d (target %u): rc 0x%x result %d stage %d flags 0x%x: %s -> 0x%x, now id %u %u mHz %ux%u row %u",
            (int)id, req.target_hz, r, req.result, req.stage, req.flags, req.why, ret, fModeId, fRefreshMilliHz, fWidth, fHeight, fRowBytes);
     return ret;
@@ -2410,6 +2898,7 @@ void PhxAMDFB::stop(IOService *provider)
         gHead1State = 0; gHead1Online = 0; gHead1VramOff = -1; gHead1Scan = -1; gHead1PipeRefresh = 0;
         if (fGammaRetry) { thread_call_cancel(fGammaRetry); while (!thread_call_free(fGammaRetry)) { thread_call_cancel(fGammaRetry); IOSleep(5); } fGammaRetry = nullptr; }
         if (fGammaLock) { IOLockLock(fGammaLock); OSSafeReleaseNULL(fGammaSvc); IOLockUnlock(fGammaLock); IOLockFree(fGammaLock); fGammaLock = nullptr; }
+        OSSafeReleaseNULL(fDdcSvc);
         if (fFlipLock) {   // HUBP1 back on A (the surface the ladder programmed) before B goes
             IOLockLock(fFlipLock); gFlipOn[fHead] = 0; flipHomeLocked(); IOLockUnlock(fFlipLock);
             IOLockFree(fFlipLock); fFlipLock = nullptr;
@@ -2425,6 +2914,10 @@ void PhxAMDFB::stop(IOService *provider)
     if (fCursorSrcBuf) { IOFree(fCursorSrcBuf, phxcursor::kSrcBytes); fCursorSrcBuf = nullptr; }
     if (fCursorBuf) { IOFree(fCursorBuf, phxcursor::kImageBytes); fCursorBuf = nullptr; }
     OSSafeReleaseNULL(fCursorSvc);
+    if (fGammaRetry) { thread_call_cancel(fGammaRetry); while (!thread_call_free(fGammaRetry)) { thread_call_cancel(fGammaRetry); IOSleep(5); } fGammaRetry = nullptr; }
+    if (fGammaLock) { IOLockLock(fGammaLock); OSSafeReleaseNULL(fGammaSvc); IOLockUnlock(fGammaLock); IOLockFree(fGammaLock); fGammaLock = nullptr; }
+    if (fBright) { fBright->shutdown(); fBright->terminate(); OSSafeReleaseNULL(fBright); }
+    OSSafeReleaseNULL(fDdcSvc);
     headsSet(0, nullptr);
     phxAgdcRemove();
     phxSurfMapRemove();

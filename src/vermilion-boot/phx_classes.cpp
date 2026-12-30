@@ -133,6 +133,7 @@ private:
     IOPCIDevice *pci{nullptr};
     IOMemoryMap *mmio{nullptr};
     IOLock *smuLock{nullptr};
+    IOLock *ddcCiLock{nullptr};   // b182: serializes DDC/CI send+delay+reply transactions across concurrent callers
     // UMA carve-out ("VRAM"): GPU MC address range and the system physical address behind it.
     uint64_t fbMcBase{0}, fbSize{0}, fbPhys{0};
     // BAR0 framebuffer aperture: the CPU window into the first fbAperLen bytes of VRAM. It is an MMIO
@@ -373,6 +374,98 @@ public:
         *len = n;
         OSCompareAndSwap(1, 0, &edidBusy);
         return kIOReturnSuccess;
+    }
+    // b182: generic DDC/CI / I2C transfer for PhxAMDFB::doI2CRequest ("phxDdcXfer", property phx-ddc-fn).
+    // Allow-listed 7-bit addresses only (0x37 DDC/CI, 0x50 EDID, 0x54 SCDC). Serialized by ddcCiLock so a
+    // send + minReplyDelay + reply pair stays atomic across concurrent clients, while edidBusy is only held
+    // during actual MMIO register transfers (released during IOSleep for minReplyDelay).
+    struct DdcStat {
+        uint32_t calls, ok, err, refused, busy;
+        uint32_t lastSrc, lastSend, lastReply, lastStatus, lastRetries;
+        uint8_t  lastAddr7;
+        int32_t  lastRc;
+    } ddcStat{};
+    IOReturn ddcXfer(phx_ddc_xfer *x, bool autoOn, uint32_t defSrc) {
+        if (!x || x->version != PHX_DDC_XFER_ABI_VERSION) return kIOReturnBadArgument;
+        x->replyGot = 0; x->rc = phxddc::kErrArg; x->diagStatus = 0; x->diagRetries = 0;
+        if (!mmio || !ddcCiLock) return kIOReturnNotReady;
+        if (x->sendLen > 128u || x->replyCap > 128u || (!x->sendLen && !x->replyCap)) return kIOReturnBadArgument;
+        if (!phxddc::i2cAddrAllowed(x->addr7)) {
+            OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&ddcStat.refused));
+            x->rc = phxddc::kErrRefused;
+            return kIOReturnSuccess;
+        }
+        IOLockLock(ddcCiLock);
+        ddcStat.calls++;
+        phxddc::Io rdIo{this, [](void *c, uint32_t r) { return static_cast<PhxBringup *>(c)->rreg(r); },
+                        [](void *, uint32_t, uint32_t) {}, [](void *, uint32_t) {}};
+        int auto_src = -1;
+        uint32_t hpd = 0;
+        if (autoOn || x->src == phxddc::kSrcOther) {
+            auto_src = phxddc::scanoutSource(rdIo);
+            if (x->src == phxddc::kSrcOther)
+                for (unsigned n = 0; n < 5; n++) if (phxddc::hpdSensed(rdIo, n)) hpd |= 1u << n;
+        }
+        bool sensed = false;
+        const uint32_t src = phxddc::resolveSource(x->src, auto_src, autoOn, defSrc, hpd, &sensed);
+        x->src = src;
+        phxddc::Io io{this, [](void *c, uint32_t r) { return static_cast<PhxBringup *>(c)->rreg(r); },
+                      [](void *c, uint32_t r, uint32_t v) { static_cast<PhxBringup *>(c)->wreg(r, v); },
+                      [](void *, uint32_t us) { IODelay(us); }};
+        auto acquireBus = [&]() -> bool {
+            for (unsigned i = 0; i < 40; i++) {
+                if (OSCompareAndSwap(0, 1, &edidBusy)) return true;
+                IOSleep(5);
+            }
+            return false;
+        };
+        const bool ddcci = (x->flags & phxddc::kDdcFlagDdcciReply) != 0;
+        const bool combined = (x->flags & phxddc::kDdcFlagCombined) != 0 && x->sendLen && x->replyCap && x->delayUs == 0;
+        phxddc::Diag d{};
+        unsigned got = 0;
+        int rc = phxddc::kOk;
+        if (combined) {
+            if (!acquireBus()) { ddcStat.busy++; x->rc = phxddc::kErrBusy; IOLockUnlock(ddcCiLock); return kIOReturnBusy; }
+            rc = phxddc::ddcXfer(io, src, x->addr7, x->sendBuf, x->sendLen, x->replyBuf, x->replyCap, ddcci, &got, &d);
+            OSCompareAndSwap(1, 0, &edidBusy);
+        } else {
+            if (x->sendLen) {
+                if (!acquireBus()) { ddcStat.busy++; x->rc = phxddc::kErrBusy; IOLockUnlock(ddcCiLock); return kIOReturnBusy; }
+                rc = phxddc::ddcXfer(io, src, x->addr7, x->sendBuf, x->sendLen, nullptr, 0, false, nullptr, &d);
+                OSCompareAndSwap(1, 0, &edidBusy);
+            }
+            if (rc == phxddc::kOk && x->replyCap) {
+                if (x->sendLen && x->delayUs) {
+                    const uint32_t us = x->delayUs > 250000u ? 250000u : x->delayUs;
+                    if (us >= 1000u) IOSleep(us / 1000u);
+                    if (us % 1000u) IODelay(us % 1000u);
+                }
+                if (!acquireBus()) { ddcStat.busy++; x->rc = phxddc::kErrBusy; IOLockUnlock(ddcCiLock); return kIOReturnBusy; }
+                rc = phxddc::ddcXfer(io, src, x->addr7, nullptr, 0, x->replyBuf, x->replyCap, ddcci, &got, &d);
+                OSCompareAndSwap(1, 0, &edidBusy);
+            }
+        }
+        x->replyGot = got;
+        x->rc = rc;
+        x->diagStatus = d.status;
+        x->diagRetries = d.retries;
+        if (rc == phxddc::kOk) ddcStat.ok++; else ddcStat.err++;
+        ddcStat.lastSrc = src; ddcStat.lastAddr7 = x->addr7;
+        ddcStat.lastSend = x->sendLen; ddcStat.lastReply = got;
+        ddcStat.lastRc = rc; ddcStat.lastStatus = d.status; ddcStat.lastRetries = d.retries;
+        IOLockUnlock(ddcCiLock);
+        return kIOReturnSuccess;
+    }
+    int ddcStatRead(struct sysctl_req *req) {
+        char b[256];
+        int len = snprintf(b, sizeof b,
+                           "calls=%u ok=%u err=%u refused=%u busy=%u last_src=0x%x addr7=0x%02x send=%u reply=%u rc=%d st=0x%x retries=%u",
+                           ddcStat.calls, ddcStat.ok, ddcStat.err, ddcStat.refused, ddcStat.busy,
+                           ddcStat.lastSrc, ddcStat.lastAddr7, ddcStat.lastSend, ddcStat.lastReply,
+                           ddcStat.lastRc, ddcStat.lastStatus, ddcStat.lastRetries);
+        if (len < 0) len = 0;
+        if (len >= static_cast<int>(sizeof b)) len = static_cast<int>(sizeof b) - 1;
+        return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
     }
     // b164: read-only helpers for PhxDynPlan (live BAR0 aperture length, active scanout source, DPCD link rate/lanes)
     uint64_t fbAperLength() const { return fbAperLen; }

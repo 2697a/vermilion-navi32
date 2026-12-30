@@ -523,4 +523,11 @@ static int phxedid_full_sysctl SYSCTL_HANDLER_ARGS {   // b127
 SYSCTL_PROC(_debug, OID_AUTO, phxedid_full, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxedid_full_sysctl, "S",
             "b127 whole EDID: 'PEDF', source, rc, length | blocks announced << 16, SW_STATUS, ARB, HPD_Y, HPD sense, then 512 "
             "bytes (AUX: blocks 2-3 via the E-DDC segment pointer)");
+static int phxddc_stat_sysctl SYSCTL_HANDLER_ARGS {   // b182
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    return gPhx ? gPhx->ddcStatRead(req) : ENXIO;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxddc_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxddc_stat_sysctl, "A",
+            "b182 DDC/CI I2C-over-AUX/DC_I2C transfer telemetry (read only)");
 

@@ -31,6 +31,7 @@ extern struct sysctl_oid sysctl__debug_phxpipe0_req, sysctl__debug_phxpipe0_dig,
 static IOReturn phxPipe2SetModeFn(phx_pipe2_setmode *m);   // b93, phx_pipe2.cpp (PhxSwitchABI.h)
 struct phx_pipe2_gamma;
 static IOReturn phxPipe2SetGammaFn(phx_pipe2_gamma *g);    // b98, phx_gamma.cpp (PhxGamma.h)
+static IOReturn phxPipe0SetGammaFn(phx_pipe2_gamma *g);    // b182, phx_gamma.cpp (MPCC_OGAM0)
 struct phx_pipe0_setmode;
 static IOReturn phxPipe0SetModeFn(phx_pipe0_setmode *m);   // b101, phx_pipe0.cpp (PhxSwitchABI.h)
 #if PHX_PIPE_DIG == 4
@@ -45,6 +46,10 @@ IOReturn PhxBringup::callPlatformFunction(const OSSymbol *functionName, bool wai
         return phxPipe2SetModeFn(static_cast<phx_pipe2_setmode *>(param1));
     if (functionName && functionName->isEqualTo("phxPipe2SetGamma"))
         return phxPipe2SetGammaFn(static_cast<phx_pipe2_gamma *>(param1));
+    if (functionName && functionName->isEqualTo("phxPipe0SetGamma"))
+        return phxPipe0SetGammaFn(static_cast<phx_pipe2_gamma *>(param1));
+    if (functionName && functionName->isEqualTo("phxDdcXfer"))
+        return ddcXfer(static_cast<phx_ddc_xfer *>(param1), gEdidAuto != 0, static_cast<uint32_t>(gEdidSrc));
     if (functionName && functionName->isEqualTo("phxPipe0SetMode"))
         return phxPipe0SetModeFn(static_cast<phx_pipe0_setmode *>(param1));
 #if PHX_PIPE_DIG == 4
@@ -208,6 +213,10 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxgamma);   // b98
         sysctl_register_oid(&sysctl__debug_phxgamma_test);
         sysctl_register_oid(&sysctl__debug_phxgamma_stat);
+        sysctl_register_oid(&sysctl__debug_phxgamma0);   // b182
+        sysctl_register_oid(&sysctl__debug_phxgamma0_test);
+        sysctl_register_oid(&sysctl__debug_phxgamma0_stat);
+        sysctl_register_oid(&sysctl__debug_phxddc_stat);
         sysctl_register_oid(&sysctl__debug_phxpipe0); sysctl_register_oid(&sysctl__debug_phxpipe0_enable);   // b99
         sysctl_register_oid(&sysctl__debug_phxpipe0_req); sysctl_register_oid(&sysctl__debug_phxpipe0_dig);
         sysctl_register_oid(&sysctl__debug_phxpipe0_key);   // navi32: resolution-change test hook

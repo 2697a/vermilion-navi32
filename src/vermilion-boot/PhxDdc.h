@@ -423,6 +423,106 @@ inline int auxEdidBlock(const Io &io, unsigned eng, uint8_t offset, uint8_t *buf
     return rc;
 }
 
+// b182: generic I2C-over-AUX write/read for allow-listed 7-bit addresses (0x37 DDC/CI, 0x50 EDID, 0x54 SCDC).
+// Write: chunks of up to 16 bytes with MOT (0x40); if `stop`, terminates with a 0-byte write without MOT (0x00).
+// Handles DP 1.4 partial I2C write replies (got == 1 -> M bytes accepted). On failure, sends STOP best-effort.
+inline int auxI2cWrite(const Io &io, unsigned eng, uint8_t addr7, const uint8_t *w, unsigned wn, bool stop, Diag *d) {
+    if (eng > 4 || !w || !wn || wn > 128) return kErrArg;
+    if (!i2cAddrAllowed(addr7)) return kErrRefused;
+    unsigned pos = 0, stall = 0;
+    int rc = kOk;
+    while (pos < wn) {
+        if (d) d->step = pos;
+        const uint8_t chunk = static_cast<uint8_t>((wn - pos) > 16u ? 16u : (wn - pos));
+        uint8_t partial = 0, got = 0;
+        rc = aux(io, eng, 0x40, addr7, w + pos, chunk, &partial, 1, &got, d);
+        if (rc != kOk) break;
+        if (got == 1 && partial < chunk) {
+            if (partial == 0) {
+                if (++stall >= 8) { rc = kErrDefer; break; }
+                delay(io, 1000);
+                continue;
+            }
+            stall = 0;
+            pos += partial;
+        } else {
+            stall = 0;
+            pos += chunk;
+        }
+    }
+    if (stop || rc != kOk) {
+        uint8_t got = 0;
+        aux(io, eng, 0x00, addr7, nullptr, 0, nullptr, 0, &got, nullptr);             // address-only write: I2C stop
+    }
+    return rc;
+}
+
+// Read: chunks of up to 16 bytes with MOT (0x50), terminating with a 0-byte read without MOT (0x10 = I2C stop).
+// When `ddcci` is true (VESA DDC/CI reply with embedded length in byte 1: 0x80 | payloadLen), reads the 2-byte header
+// first to determine the exact packet size (2 + payloadLen + 1 checksum, clamped to rn) so we never over-read past the
+// monitor's reply packet.
+inline int auxI2cRead(const Io &io, unsigned eng, uint8_t addr7, uint8_t *r, unsigned rn, bool ddcci, unsigned *gotOut, Diag *d) {
+    if (gotOut) *gotOut = 0;
+    if (eng > 4 || !r || !rn || rn > 128) return kErrArg;
+    if (!i2cAddrAllowed(addr7)) return kErrRefused;
+    unsigned pos = 0, want = rn;
+    uint8_t got = 0;
+    int rc = kOk;
+    if (ddcci && rn >= 3u) {
+        while (pos < 2u) {
+            if (d) d->step = pos;
+            rc = aux(io, eng, 0x50, addr7, nullptr, static_cast<uint8_t>(2u - pos), r + pos, static_cast<uint8_t>(2u - pos), &got, d);
+            if (rc != kOk) break;
+            if (!got) { rc = kErrNack; break; }
+            pos += got;
+        }
+        if (rc == kOk && pos >= 2u && (r[1] & 0x80u)) {
+            const unsigned pkt = 2u + (r[1] & 0x7Fu) + 1u;
+            if (pkt < want) want = pkt;
+        }
+    }
+    while (rc == kOk && pos < want) {
+        if (d) d->step = pos;
+        const uint8_t chunk = static_cast<uint8_t>((want - pos) > 16u ? 16u : (want - pos));
+        rc = aux(io, eng, 0x50, addr7, nullptr, chunk, r + pos, chunk, &got, d);
+        if (rc != kOk) break;
+        if (!got) { rc = kErrNack; break; }
+        pos += got;
+    }
+    aux(io, eng, 0x10, addr7, nullptr, 0, nullptr, 0, &got, nullptr);                 // address-only read: I2C stop
+    if (gotOut) *gotOut = pos;
+    return rc;
+}
+
+// Unified single-phase or combined transfer on source 0x10..0x14 (HDMI DC_I2C) or 0x20..0x24 (DP AUX).
+// If both w (wn > 0) and r (rn > 0) are supplied, performs a combined write (no STOP) + repeated-START read.
+inline int ddcXfer(const Io &io, unsigned source, uint8_t addr7, const uint8_t *w, unsigned wn,
+                   uint8_t *r, unsigned rn, bool ddcci, unsigned *gotOut, Diag *d) {
+    if (gotOut) *gotOut = 0;
+    if (!i2cAddrAllowed(addr7)) return kErrRefused;
+    const bool viaAux = (source & 0xF0u) == 0x20u;
+    const unsigned n = source & 0x0Fu;
+    if ((!viaAux && (source & 0xF0u) != 0x10u) || n > 4u) return kErrArg;
+    if ((!wn && !rn) || (wn && !w) || (rn && !r) || wn > 128u || rn > 128u) return kErrArg;
+    if (!viaAux) {
+        const int rc = i2cXfer(io, n, addr7, w, wn, r, rn, d);
+        if (rc == kOk && rn && gotOut) {
+            unsigned got = rn;
+            if (ddcci && rn >= 3u && (r[1] & 0x80u)) {
+                const unsigned pkt = 2u + (r[1] & 0x7Fu) + 1u;
+                if (pkt < got) got = pkt;
+            }
+            *gotOut = got;
+        }
+        return rc;
+    }
+    if (wn && !rn) return auxI2cWrite(io, n, addr7, w, wn, true, d);
+    if (!wn && rn) return auxI2cRead(io, n, addr7, r, rn, ddcci, gotOut, d);
+    const int wrc = auxI2cWrite(io, n, addr7, w, wn, false, d);
+    if (wrc != kOk) return wrc;
+    return auxI2cRead(io, n, addr7, r, rn, ddcci, gotOut, d);
+}
+
 // ---- EDID -----------------------------------------------------------------------------------------------------------
 inline bool blockOk(const uint8_t *b) { uint8_t s = 0; for (int i = 0; i < 128; i++) s = static_cast<uint8_t>(s + b[i]); return s == 0; }
 
@@ -552,4 +652,32 @@ inline uint32_t resolveSource(uint32_t req, int autoSrc, bool autoOn, uint32_t d
     return (autoOn && autoSrc >= 0) ? static_cast<uint32_t>(autoSrc) : defSrc;
 }
 
+enum : uint32_t {
+    kDdcFlagDdcciReply = 1u << 0,   // reply is a VESA DDC/CI packet (embedded length in byte 1: 0x80 | len)
+    kDdcFlagCombined   = 1u << 1,   // single combined write (no STOP) + repeated-START read
+};
+
 }  // namespace phxddc
+
+// b182: ABI between PhxAMDFB::doI2CRequest (VermilionAccel) and PhxBringup's platform function "phxDdcXfer"
+// (property phx-ddc-fn). Allow-listed 7-bit addresses only (0x37 DDC/CI, 0x50 EDID, 0x54 SCDC).
+#define PHX_DDC_XFER_ABI_VERSION 1u
+struct phx_ddc_xfer {
+    uint32_t version;        // in: PHX_DDC_XFER_ABI_VERSION
+    uint32_t src;            // in/out: kSrcAuto / kSrcOther / explicit 0x10..0x24 -> resolved source
+    uint8_t  addr7;          // in: 7-bit I2C address (0x37, 0x50, 0x54)
+    uint8_t  pad[3];
+    uint32_t flags;          // in: phxddc::kDdcFlag*
+    uint32_t delayUs;        // in: delay between send (with STOP) and reply (clamped <= 250000 us)
+    uint32_t sendLen;        // in: 0..128
+    uint32_t replyCap;       // in: 0..128
+    uint32_t replyGot;       // out: actual bytes received
+    int32_t  rc;             // out: phxddc::kOk or kErr*
+    uint32_t diagStatus;     // out: last hardware SW_STATUS
+    uint32_t diagRetries;    // out: AUX defer retries
+    uint8_t  sendBuf[128];   // in
+    uint8_t  replyBuf[128];  // out
+};
+#ifdef __cplusplus
+static_assert(sizeof(struct phx_ddc_xfer) == 300, "phx_ddc_xfer is 300 B");
+#endif

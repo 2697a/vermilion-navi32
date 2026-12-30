@@ -48,10 +48,20 @@ enum Mode { kModeBypass = 0, kModeAuto = 1, kModeTable = 2 };
 enum Res { kApplied = 0, kBypass = 1, kSame = 2, kOff = 3, kBusy = 4, kNotLit = 5, kRefused = 6, kFailed = 7, kHalted = 8 };
 static const char *const kResName[] = {"applied", "bypass", "same", "off", "busy", "not lit", "refused", "FAILED", "HALTED"};
 
-// MPCC_OGAM1 (dcn_3_2_0_offset.h regMPCC_OGAM1_*, BASE_IDX 3 = 0x9000) and MPCC1_MPCC_MEM_PWR_CTRL
-static constexpr uint32_t kControl = 0x09106, kLutIndex = 0x09107, kLutData = 0x09108, kLutControl = 0x09109,
-                          kRamA = 0x0910A, kRamB = 0x0912D, kRamBEnd = 0x0914F, kMemPwr = 0x09022, kLockSel = 0x0901A;
-// Bank layout from kRamA / kRamB: START_CNTL B,G,R +0..2, START_SLOPE_CNTL B,G,R +3..5, START_BASE_CNTL +6..8 (not written,
+// MPCC_OGAM register bank descriptors (dcn_3_2_0_offset.h, BASE_IDX 3 = 0x9000):
+//   MPCC_OGAM0: control 0x090A8..ramBEnd 0x090F1, MPCC0_MPCC_MEM_PWR_CTRL 0x0900D, MPCC0_MPCC_UPDATE_LOCK_SEL 0x09005
+//   MPCC_OGAM1: control 0x09106..ramBEnd 0x0914F, MPCC1_MPCC_MEM_PWR_CTRL 0x09022, MPCC1_MPCC_UPDATE_LOCK_SEL 0x0901A
+// Stride between OGAM0 and OGAM1 is 0x5E (94 dwords), verified against Linux DCN 3.2 register captures (phx_p0odm_1440p240_to.inc).
+struct Regs {
+    uint32_t control, lutIndex, lutData, lutControl, ramA, ramB, ramBEnd, memPwr, lockSel;
+};
+static constexpr Regs kRegs0 = {0x090A8, 0x090A9, 0x090AA, 0x090AB, 0x090AC, 0x090CF, 0x090F1, 0x0900D, 0x09005};
+static constexpr Regs kRegs1 = {0x09106, 0x09107, 0x09108, 0x09109, 0x0910A, 0x0912D, 0x0914F, 0x09022, 0x0901A};
+// Backward-compatible MPCC_OGAM1 aliases
+static constexpr uint32_t kControl = kRegs1.control, kLutIndex = kRegs1.lutIndex, kLutData = kRegs1.lutData,
+                          kLutControl = kRegs1.lutControl, kRamA = kRegs1.ramA, kRamB = kRegs1.ramB,
+                          kRamBEnd = kRegs1.ramBEnd, kMemPwr = kRegs1.memPwr, kLockSel = kRegs1.lockSel;
+// Bank layout from ramA / ramB: START_CNTL B,G,R +0..2, START_SLOPE_CNTL B,G,R +3..5, START_BASE_CNTL +6..8 (not written,
 // as Linux), END_CNTL1/END_CNTL2 B +9/+10, G +11/+12, R +13/+14, OFFSET +15..17 (not written), REGION_0_1..32_33 +18..34
 static constexpr uint32_t kOffStart = 0, kOffSlope = 3, kOffEnd = 9, kOffRegion = 18, kNRegionRegs = 17;
 static constexpr uint32_t kModeMask = 0x3, kSelectShift = 2, kModeCurShift = 7, kSelCurShift = 9;   // CONTROL fields
@@ -59,7 +69,7 @@ static constexpr uint32_t kHostSel = 0x40, kColorMask = 0x7;                    
 static constexpr uint32_t kPwrDis = 0x4, kPwrStateShift = 8;                                          // MEM_PWR_CTRL fields
 static constexpr uint32_t kPwrWaitUs = 100, kPwrStepUs = 10;
 
-inline bool writable(uint32_t reg) { return (reg >= kControl && reg <= kRamBEnd) || reg == kMemPwr; }
+inline bool writable(uint32_t reg, const Regs &r = kRegs1) { return (reg >= r.control && reg <= r.ramBEnd) || reg == r.memPwr; }
 
 // ---- the curve
 static constexpr unsigned kN = 256, kPoints = 155, kRegions = 11;
@@ -186,11 +196,11 @@ struct Image { W w[kMaxW]; unsigned n; uint32_t bank; };
 inline void put(Image &im, uint32_t reg, uint32_t val, uint32_t rmw = ~0u, uint32_t rb = 0) {
     if (im.n < kMaxW) im.w[im.n++] = {reg, val & rmw, rmw, rb};
 }
-inline void image(const Pwl &p, uint32_t bank, Image &im) {
+inline void image(const Pwl &p, uint32_t bank, Image &im, const Regs &reg = kRegs1) {
     im.n = 0; im.bank = bank & 1;
-    const uint32_t base = im.bank ? kRamB : kRamA;
-    put(im, kLutControl, kColorMask | (im.bank ? kHostSel : 0), kColorMask | kHostSel);   // WRITE_COLOR_MASK 7, HOST_SEL
-    put(im, kLutIndex, 0);
+    const uint32_t base = im.bank ? reg.ramB : reg.ramA;
+    put(im, reg.lutControl, kColorMask | (im.bank ? kHostSel : 0), kColorMask | kHostSel);   // WRITE_COLOR_MASK 7, HOST_SEL
+    put(im, reg.lutIndex, 0);
     static const unsigned bgr[3] = {2, 1, 0};   // the registers run B, G, R; the Pwl arrays R, G, B
     for (unsigned k = 0; k < 3; k++) put(im, base + kOffStart + k, p.start[bgr[k]] & 0x3ffff, ~0u, 0x07f3ffffu);   // START_SEGMENT 0
     for (unsigned k = 0; k < 3; k++) put(im, base + kOffSlope + k, p.slope[bgr[k]] & 0x3ffff, ~0u, 0x3ffff);
@@ -200,14 +210,14 @@ inline void image(const Pwl &p, uint32_t bank, Image &im) {
     }
     for (unsigned r = 0; r < kNRegionRegs; r++) put(im, base + kOffRegion + r, p.region[r] & 0x71ff71ffu, ~0u, 0x71ff71ffu);
     if (p.equal) {
-        for (unsigned i = 0; i < kPoints; i++) put(im, kLutData, p.data[0][i] & 0x3ffff);
+        for (unsigned i = 0; i < kPoints; i++) put(im, reg.lutData, p.data[0][i] & 0x3ffff);
         return;
     }
     static const uint32_t colorMask[3] = {4, 2, 1};   // R, G, B
     for (unsigned c = 0; c < 3; c++) {
-        if (c) put(im, kLutIndex, 0);
-        put(im, kLutControl, colorMask[c], kColorMask);
-        for (unsigned i = 0; i < kPoints; i++) put(im, kLutData, p.data[c][i] & 0x3ffff);
+        if (c) put(im, reg.lutIndex, 0);
+        put(im, reg.lutControl, colorMask[c], kColorMask);
+        for (unsigned i = 0; i < kPoints; i++) put(im, reg.lutData, p.data[c][i] & 0x3ffff);
     }
 }
 
@@ -217,7 +227,7 @@ struct Io {
     uint32_t (*rd)(void *c, uint32_t reg);
     void (*wr)(void *c, uint32_t reg, uint32_t v);
     void (*delayUs)(void *c, uint32_t us);
-    bool (*p0Same)(void *c, int after, const char **why);   // pipe 0 unchanged: before (after = 0) and after our writes
+    bool (*p0Same)(void *c, int after, const char **why);   // pipe 0 unchanged: before (after = 0) and after our writes (null = skip)
 };
 struct Stats {
     uint32_t applied, bypass, same, busy, refused, failed, halted, pwrFail, rbFail, writes;
@@ -246,35 +256,35 @@ inline int end(Stats &st, int res, const char *what, const char **why) {
     return res;
 }
 inline void wr(const Io &io, Stats &st, uint32_t reg, uint32_t v) { io.wr(io.c, reg, v); st.writes++; st.lastWrites++; }
-inline int afterWrites(const Io &io, Stats &st, int res, const char *what, const char **why) {
-    st.lastCtlAfter = io.rd(io.c, kControl);
+inline int afterWrites(const Io &io, const Regs &reg, Stats &st, int res, const char *what, const char **why) {
+    st.lastCtlAfter = io.rd(io.c, reg.control);
     const char *w = nullptr;
-    if (!io.p0Same(io.c, 1, &w)) return end(st, kHalted, w ? w : "pipe 0 changed after the gamma writes", why);
+    if (io.p0Same && !io.p0Same(io.c, 1, &w)) return end(st, kHalted, w ? w : "pipe 0 changed after the gamma writes", why);
     return end(st, res, what, why);
 }
 // p = null: bypass. im: the caller's buffer (too large for a kernel stack).
-inline int apply(const Io &io, Stats &st, const Pwl *p, Image &im, const char **why) {
+inline int apply(const Io &io, const Regs &reg, Stats &st, const Pwl *p, Image &im, const char **why) {
     st.lastWrites = 0;
-    const uint32_t ctl = io.rd(io.c, kControl);
+    const uint32_t ctl = io.rd(io.c, reg.control);
     st.lastCtlBefore = st.lastCtlAfter = ctl;
     const char *w = nullptr;
-    if (!io.p0Same(io.c, 0, &w)) return end(st, kRefused, w ? w : "pipe 0 differs before the gamma write", why);
+    if (io.p0Same && !io.p0Same(io.c, 0, &w)) return end(st, kRefused, w ? w : "pipe 0 differs before the gamma write", why);
     if (!p) {
         if ((ctl & kModeMask) == 0 && ((ctl >> kModeCurShift) & 3) == 0) return end(st, kSame, "already bypassed", why);
-        wr(io, st, kControl, 0);
-        return afterWrites(io, st, kBypass, "bypass", why);
+        wr(io, st, reg.control, 0);
+        return afterWrites(io, reg, st, kBypass, "bypass", why);
     }
     if (pending(ctl)) return end(st, kBusy, "a CONTROL latch is still pending", why);
     const uint32_t bank = nextBank(ctl);
     st.lastBank = bank;
-    image(*p, bank, im);
+    image(*p, bank, im, reg);
     for (unsigned i = 0; i < im.n; i++)
-        if (!writable(im.w[i].reg)) return end(st, kFailed, "image write outside MPCC_OGAM1 (nothing written)", why);
-    const uint32_t pw = io.rd(io.c, kMemPwr);
-    if (!(pw & kPwrDis)) wr(io, st, kMemPwr, pw | kPwrDis);
+        if (!writable(im.w[i].reg, reg)) return end(st, kFailed, "image write outside MPCC_OGAM (nothing written)", why);
+    const uint32_t pw = io.rd(io.c, reg.memPwr);
+    if (!(pw & kPwrDis)) wr(io, st, reg.memPwr, pw | kPwrDis);
     uint32_t us = 0;
-    while ((io.rd(io.c, kMemPwr) >> kPwrStateShift) & 3) {
-        if (us >= kPwrWaitUs) { st.pwrFail++; return afterWrites(io, st, kFailed, "MEM_PWR_STATE not 0 after 100 us (no LUT write)", why); }
+    while ((io.rd(io.c, reg.memPwr) >> kPwrStateShift) & 3) {
+        if (us >= kPwrWaitUs) { st.pwrFail++; return afterWrites(io, reg, st, kFailed, "MEM_PWR_STATE not 0 after 100 us (no LUT write)", why); }
         io.delayUs(io.c, kPwrStepUs);
         us += kPwrStepUs;
     }
@@ -288,11 +298,14 @@ inline int apply(const Io &io, Stats &st, const Pwl *p, Image &im, const char **
         const W &x = im.w[i];
         if (x.rb && ((io.rd(io.c, x.reg) ^ x.val) & x.rb)) {
             st.rbFail++; st.lastRbReg = x.reg;
-            return afterWrites(io, st, kFailed, "a bank register did not read back (not selected)", why);
+            return afterWrites(io, reg, st, kFailed, "a bank register did not read back (not selected)", why);
         }
     }
-    wr(io, st, kControl, 2u | bank << kSelectShift);
-    return afterWrites(io, st, kApplied, bank ? "bank B written, SELECT B" : "bank A written, SELECT A", why);
+    wr(io, st, reg.control, 2u | bank << kSelectShift);
+    return afterWrites(io, reg, st, kApplied, bank ? "bank B written, SELECT B" : "bank A written, SELECT A", why);
+}
+inline int apply(const Io &io, Stats &st, const Pwl *p, Image &im, const char **why) {
+    return apply(io, kRegs1, st, p, im, why);
 }
 
 }  // namespace phxgamma

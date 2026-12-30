@@ -177,3 +177,144 @@ static int phxGammaStatSysctl SYSCTL_HANDLER_ARGS {
 }
 SYSCTL_PROC(_debug, OID_AUTO, phxgamma_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxGammaStatSysctl, "A",
             "b98 head-1 gamma: kill switch, counters, last result, live OGAM1 registers (root)");
+
+// ---- b182: head-0 gamma on MPCC_OGAM0 (Night Shift, ColorSync, software gamma) -------------------------------------
+// Runs under gP2Busy (never races with pipe-0 mode switches). Only writes MPCC_OGAM0 (0x090A8..0x090F1) and
+// MPCC0_MPCC_MEM_PWR_CTRL (0x0900D), and only while OTG0 is running. Identity tables take the bypass path (CONTROL=0;
+// already bypassed = zero register writes at boot). Instant kill switch: debug.phxgamma0=0 (or boot-arg phxgamma0=0).
+static int gGamma0On = 1;                  // debug.phxgamma0 (default 1; boot-arg phxgamma0=0 disables)
+static int gGamma0Test = -1;               // debug.phxgamma0_test
+static phxgamma::Stats gGamma0St;
+static uint32_t gGamma0Calls, gGamma0Off, gGamma0Identity, gGamma0NotLit, gGamma0EngineBusy, gGamma0Us, gGamma0MaxUs;
+static char gGamma0Why[64];
+static uint16_t gGamma0Last[3][phxgamma::kN];
+static uint32_t gGamma0LastMode;
+static int gGamma0LastValid;
+
+static void gamma0SetBoot(int on) { gGamma0On = on ? 1 : 0; }
+static void gam0Wr(void *c, uint32_t r, uint32_t v) {
+    if (!phxgamma::writable(r, phxgamma::kRegs0)) return;
+    static_cast<PhxBringup *>(c)->p2Wr(r, v);
+}
+
+static int gam0Run(uint32_t mode, const uint16_t t[3][phxgamma::kN], const char **why) {
+    if (!(gPhx->p2Rd(phxp2::kOtg0Control) & 1u)) {
+        gGamma0NotLit++; gGamma0St.lastRes = phxgamma::kNotLit;
+        *why = "OTG0 not enabled";
+        return phxgamma::kNotLit;
+    }
+    bool bypass = mode == phxgamma::kModeBypass;
+    if (mode == phxgamma::kModeAuto && phxgamma::isIdentity(t)) { bypass = true; gGamma0Identity++; }
+    if (!bypass) phxgamma::build(t, gGammaPwl);
+    const phxgamma::Io io = {gPhx, gamRd, gam0Wr, p2IoDelay, nullptr};
+    const uint64_t t0 = mach_absolute_time();
+    const int r = phxgamma::apply(io, phxgamma::kRegs0, gGamma0St, bypass ? nullptr : &gGammaPwl, gGammaImg, why);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    gGamma0Us = static_cast<uint32_t>(ns / 1000);
+    if (gGamma0Us > gGamma0MaxUs) gGamma0MaxUs = gGamma0Us;
+    static uint32_t logged0;
+    if (r == phxgamma::kFailed || ((r == phxgamma::kApplied || r == phxgamma::kBypass) && logged0++ < 8))
+        IOLog("PhxBringup: gamma0 %s bank %u CONTROL 0x%x -> 0x%x, %u writes, %u us: %s\n", phxgamma::kResName[r],
+              gGamma0St.lastBank, gGamma0St.lastCtlBefore, gGamma0St.lastCtlAfter, gGamma0St.lastWrites, gGamma0Us,
+              *why ? *why : "");
+    return r;
+}
+static void gam0Keep(int r, const char *why) { gGamma0St.lastRes = r; strlcpy(gGamma0Why, why ? why : "", sizeof gGamma0Why); }
+
+static IOReturn phxPipe0SetGammaFn(phx_pipe2_gamma *g) {
+    if (!g || g->version != PHX_PIPE2_GAMMA_VERSION || g->mode > phxgamma::kModeTable) return kIOReturnBadArgument;
+    OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&gGamma0Calls));
+    g->bank = 0; g->control = 0;
+    if (!p2Up()) { g->result = phxgamma::kNotLit; strlcpy(g->why, "PhxBringup not ready", sizeof g->why); return kIOReturnSuccess; }
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) {
+        gGamma0EngineBusy++;
+        g->result = phxgamma::kBusy; strlcpy(g->why, "display engine busy", sizeof g->why);
+        return kIOReturnBusy;
+    }
+    memcpy(gGamma0Last, g->table, sizeof gGamma0Last);
+    gGamma0LastMode = g->mode; gGamma0LastValid = 1;
+    const char *w = nullptr;
+    int r;
+    if (!gGamma0On) { gGamma0Off++; r = phxgamma::kOff; w = "debug.phxgamma0=0: kept, not written"; gGamma0St.lastRes = r; }
+    else r = gam0Run(g->mode, gGamma0Last, &w);
+    gam0Keep(r, w);
+    g->result = r; g->bank = gGamma0St.lastBank; g->control = gGamma0St.lastCtlAfter;
+    strlcpy(g->why, w ? w : "", sizeof g->why);
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    return r == phxgamma::kBusy ? kIOReturnBusy : kIOReturnSuccess;
+}
+
+static int phxGamma0Sysctl SYSCTL_HANDLER_ARGS {
+    int v = gGamma0On;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v != 0 && v != 1) return EINVAL;
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+    const int was = gGamma0On;
+    gGamma0On = v;
+    int r = phxgamma::kSame;
+    const char *w = "unchanged";
+    if (p2Up() && v != was) {
+        if (v) r = gGamma0LastValid ? gam0Run(gGamma0LastMode, gGamma0Last, &w) : phxgamma::kSame;
+        else r = gam0Run(phxgamma::kModeBypass, gGamma0Last, &w);
+        if (v && !gGamma0LastValid) w = "on; no table yet";
+        gam0Keep(r, w);
+    }
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    return r == phxgamma::kBusy ? EBUSY : r == phxgamma::kFailed ? EIO : 0;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxgamma0, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxGamma0Sysctl, "I",
+            "b182 head-0 gamma (MPCC_OGAM0, Night Shift): 1 on (default; identity = bypass), 0 off (instant bypass)");
+
+static int phxGamma0TestSysctl SYSCTL_HANDLER_ARGS {
+    int v = gGamma0Test;
+    const int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (proc_suser(req->p)) return EPERM;
+    if (v < 0 || v > 3) return EINVAL;
+    if (!p2Up()) return ENXIO;
+    if (!OSCompareAndSwap(0, 1, &gP2Busy)) return EBUSY;
+    static uint16_t t[3][phxgamma::kN];
+    static const uint32_t scale[4][3] = {{0, 0, 0}, {256, 256, 256}, {128, 128, 128}, {256, 205, 154}};
+    for (unsigned c = 0; c < 3; c++)
+        for (unsigned i = 0; i < phxgamma::kN; i++) t[c][i] = static_cast<uint16_t>(i * 257u * scale[v][c] / 256u);
+    gGamma0Test = v;
+    const char *w = nullptr;
+    const int r = gam0Run(v ? phxgamma::kModeTable : phxgamma::kModeBypass, t, &w);
+    gam0Keep(r, w);
+    OSCompareAndSwap(1, 0, &gP2Busy);
+    return r == phxgamma::kApplied || r == phxgamma::kBypass || r == phxgamma::kSame ? 0 : r == phxgamma::kBusy ? EBUSY : EIO;
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxgamma0_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, phxGamma0TestSysctl, "I",
+            "b182 head-0 gamma test tables (root): 0 bypass, 1 identity, 2 half, 3 warm");
+
+static int phxGamma0StatSysctl SYSCTL_HANDLER_ARGS {
+    (void)oidp; (void)arg1; (void)arg2;
+    if (req->newptr) return EPERM;
+    char b[640];
+    const phxgamma::Stats &s = gGamma0St;
+    const int lr = s.lastRes >= 0 && s.lastRes <= phxgamma::kHalted ? s.lastRes : phxgamma::kOff;
+    int len = snprintf(b, sizeof b,
+                       "on=%d calls=%u off=%u applied=%u bypass=%u same=%u identity=%u busy=%u engine_busy=%u not_lit=%u "
+                       "failed=%u pwr_fail=%u rb_fail=%u rb_reg=0x%x writes=%u pwr_wait_us=%u max=%u us=%u max_us=%u "
+                       "test=%d last=%s bank=%u ctl=0x%x->0x%x last_writes=%u why=%s",
+                       gGamma0On, gGamma0Calls, gGamma0Off, s.applied, s.bypass, s.same, gGamma0Identity, s.busy, gGamma0EngineBusy,
+                       gGamma0NotLit, s.failed, s.pwrFail, s.rbFail, s.lastRbReg, s.writes, s.pwrWaitUs, s.pwrWaitMax,
+                       gGamma0Us, gGamma0MaxUs, gGamma0Test, gGamma0Calls || gGamma0Test >= 0 ? phxgamma::kResName[lr] : "none",
+                       s.lastBank, s.lastCtlBefore, s.lastCtlAfter, s.lastWrites, gGamma0Why);
+    if (len < 0) len = 0;
+    if (len > static_cast<int>(sizeof b) - 1) len = sizeof b - 1;
+    if (p2Up() && !proc_suser(req->p) && len < static_cast<int>(sizeof b) - 1) {
+        const int k = snprintf(b + len, sizeof b - static_cast<size_t>(len),
+                               " | live CONTROL=0x%x MEM_PWR_CTRL=0x%x LUT_CONTROL=0x%x UPDATE_LOCK_SEL=0x%x",
+                               gPhx->p2Rd(phxgamma::kRegs0.control), gPhx->p2Rd(phxgamma::kRegs0.memPwr),
+                               gPhx->p2Rd(phxgamma::kRegs0.lutControl), gPhx->p2Rd(phxgamma::kRegs0.lockSel));
+        if (k > 0) len += k;
+        if (len > static_cast<int>(sizeof b) - 1) len = sizeof b - 1;
+    }
+    return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, phxgamma0_stat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, phxGamma0StatSysctl, "A",
+            "b182 head-0 gamma: kill switch, counters, last result, live OGAM0 registers (root)");

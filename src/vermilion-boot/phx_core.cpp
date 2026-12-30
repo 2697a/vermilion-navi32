@@ -47,6 +47,7 @@ bool PhxBringup::start(IOService *provider) {
     else
         IOLog("PhxBringup: BAR2 (doorbell) could not be mapped\n");
     smuLock = IOLockAlloc();
+    ddcCiLock = IOLockAlloc();   // b182: DDC/CI transfer serialization
     gpuLock = IOLockAlloc();
     vramLock = IOLockAlloc();   // b156
     clearLock = IOLockAlloc();
@@ -90,6 +91,9 @@ bool PhxBringup::start(IOService *provider) {
     setProperty("phx-build", PHX_KEXT_BUILD, 32);
     setProperty("phx-edid-fn", kOSBooleanTrue);   // b79: PhxAMDFB may call the "phxEdidRead" platform function
     setProperty("phx-edid-full-fn", kOSBooleanTrue);   // b134: ... and "phxEdidReadFull" (out = 512 bytes)
+    setProperty("phx-ddc-fn", kOSBooleanTrue);   // b182: PhxAMDFB::doI2CRequest may call "phxDdcXfer" (DDC/CI over AUX/I2C)
+    { uint32_t g0 = 1; if (PE_parse_boot_argn("phxgamma0", &g0, sizeof(g0))) gamma0SetBoot(g0 != 0 ? 1 : 0); }
+    setProperty("phx-pipe0-gamma-fn", kOSBooleanTrue);   // b182: PhxAMDFB head 0 may call "phxPipe0SetGamma" (MPCC_OGAM0)
     // b138: phxPipe0SetMode takes the replay set's keys (height * 1000 + Hz) and its plans write Linux's HUBP0 pitch per mode:
     // PhxAccel b138 then offers the EDID's other resolutions on head 0 and resizes its scan-out geometry
     setProperty("phx-p0-keys", kOSBooleanTrue);
@@ -177,6 +181,9 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxdmub_caps); sysctl_unregister_oid(&sysctl__debug_phxdmub_caps_stat);   // b141
         sysctl_unregister_oid(&sysctl__debug_phxgamma); sysctl_unregister_oid(&sysctl__debug_phxgamma_test);   // b98
         sysctl_unregister_oid(&sysctl__debug_phxgamma_stat);
+        sysctl_unregister_oid(&sysctl__debug_phxgamma0); sysctl_unregister_oid(&sysctl__debug_phxgamma0_test);   // b182
+        sysctl_unregister_oid(&sysctl__debug_phxgamma0_stat);
+        sysctl_unregister_oid(&sysctl__debug_phxddc_stat);
         sysctl_unregister_oid(&sysctl__debug_phxpipe0); sysctl_unregister_oid(&sysctl__debug_phxpipe0_enable);   // b99
         sysctl_unregister_oid(&sysctl__debug_phxpipe0_mode); sysctl_unregister_oid(&sysctl__debug_phxpipe0_stat);
         sysctl_unregister_oid(&sysctl__debug_phxpipe0_plan); sysctl_unregister_oid(&sysctl__debug_phxpipe0_dead);
@@ -250,6 +257,10 @@ void PhxBringup::stop(IOService *provider) {
     if (smuLock) {
         IOLockFree(smuLock);
         smuLock = nullptr;
+    }
+    if (ddcCiLock) {
+        IOLockFree(ddcCiLock);
+        ddcCiLock = nullptr;
     }
     IOService::stop(provider);
 }
