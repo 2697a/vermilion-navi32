@@ -203,6 +203,21 @@ static BOOL nvmtl_ws_publish_settled(NSArray *settled, NVMTLCommandBuffer *cb) {
 // at 90 frames a second.
 static void nvmtl_ws_mark_pending(NVMTLCommandBuffer *cb) {
     if (!nvmtl_ws_kernel_waits()) return;
+    // Fast path: when WindowServer GPU scanout owns the display plane, NVAccel skips display swaps
+    // (nvaccel_iop_skipped_foreign) and only ever waits on NMX RM VRAM surfaces (t->_vramOn).
+    // Skipping redundant SURFGPUMARK ioctls & ObjC set allocations here eliminates ~1,500 kernel calls/sec
+    // with zero waits on AMD while keeping full marking active before acquire or for any _vramOn surface.
+    if (nvmtl_vk_scanout_on()) {
+        BOOL anyVram = NO;
+        for (NVMTLSubmissionPart *part in cb->_parts) {
+            if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
+            for (NVMTLTexture *t in part->surfaces) {
+                if (t->_surf && t->_vramOn) { anyVram = YES; break; }
+            }
+            if (anyVram) break;
+        }
+        if (!anyVram) return;
+    }
     NSMutableSet *ids = nil;
     for (NVMTLSubmissionPart *part in cb->_parts) {
         if (![part isKindOfClass:[NVMTLSubmissionPart class]]) continue;
@@ -1031,6 +1046,148 @@ static void nvmtl_prepare_submission_copies(NVMTLSubmissionPart *part) {
     }
     return YES;
 }
+static BOOL nvmtl_ws_batch_enabled(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char *me = getprogname();
+        const char *e = getenv("NVMTL_WS_SUBMIT_BATCH");
+        env = (me && !strcmp(me, "WindowServer") && !(e && e[0] == '0')) ? 1 : 0;
+        nvlog("commit: WS submit micro-batching %s (NVMTL_WS_SUBMIT_BATCH=%s)",
+              env ? "ON" : "off", e ? e : "unset");
+    }
+    if (env != 1) return NO;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-batch-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&off, memory_order_relaxed) ? NO : YES;
+}
+static uint64_t nvmtl_ws_batch_us(void) {
+    if (!nvmtl_ws_batch_enabled()) return 0;
+    static int us = -1;
+    if (us < 0) {
+        const char *e = getenv("NVMTL_WS_BATCH_US");
+        int v = e ? atoi(e) : 150;
+        if (v < 0) v = 0;
+        if (v > 500) v = 500;
+        us = v;
+        nvlog("commit: WS submit micro-batch window %d us (NVMTL_WS_BATCH_US=%s)", us, e ? e : "unset");
+    }
+    return (uint64_t)us;
+}
+static uint64_t g_ws_batch_deadline_ns, g_ws_batch_gen;
+static BOOL g_ws_batch_timer_armed;
+static _Atomic int g_ws_batch_holding;
+static BOOL nvmtl_ws_cb_is_display(NVMTLCommandBuffer *cb) {
+    return cb && (cb->_directSlotActive || objc_getAssociatedObject(cb, nvmtl_ws_shown_key) != nil);
+}
+static BOOL nvmtl_ws_cb_is_flush_trigger(NVMTLCommandBuffer *cb) {
+    if (!cb) return YES;
+    if (nvmtl_ws_cb_is_display(cb) || cb->_presentations.count || cb->_nWait || cb->_cbError ||
+        cb->_executionDone || cb->_partsRetiring || cb->_commitMarking ||
+        cb->_nextSubmit > 0 || cb->_nextPart > 0 || cb->_parts.count != 1)
+        return YES;
+    NVMTLSubmissionPart *part = cb->_parts[0];
+    if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return YES;
+    if (part->claimed || part->inflight || part->aheadFailed || part->waitEvent ||
+        part->signalEvent || part->signals.count || !part->commands.cb ||
+        part->commands.in_rp || part->commands.counter_error)
+        return YES;
+    nvmtl_prepare_submission_copies(part);
+    if (part->hasHostCopies) return YES;
+    return NO;
+}
+static BOOL nvmtl_ws_all_pending_deferrable(unsigned *outUnsub) {
+    unsigned unsub = 0;
+    for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
+        if (nvmtl_ws_cb_is_flush_trigger(cb)) return NO;
+        unsub++;
+    }
+    if (outUnsub) *outUnsub = unsub;
+    return unsub > 0 && unsub < 6;
+}
+static void nvmtl_pump_buffers(void);
+static void nvmtl_ws_batch_flush_now(void) {
+    if (!atomic_load_explicit(&g_ws_batch_holding, memory_order_acquire)) return;
+    @synchronized ([NVMTLCommandBuffer class]) {
+        if (g_ws_batch_deadline_ns || atomic_load_explicit(&g_ws_batch_holding, memory_order_relaxed)) {
+            g_ws_batch_deadline_ns = 0;
+            g_ws_batch_timer_armed = NO;
+            g_ws_batch_gen++;
+            atomic_store_explicit(&g_ws_batch_holding, 0, memory_order_release);
+            nvmtl_pump_buffers();
+        }
+    }
+}
+static void nvmtl_gsub_submit_batch(NVMTLCommandBuffer * __unsafe_unretained *cbs,
+                                    NVMTLSubmissionPart * __unsafe_unretained *parts,
+                                    unsigned bn) {
+    if (!bn) return;
+    if (bn == 1) {
+        NVMTLCommandBuffer *cb = cbs[0];
+        NVMTLSubmissionPart *part = parts[0];
+        nvmtl_inflight *f = nvmtl_vk_inflight_new();
+        if (!f) return;
+        for (NVMTLBuffer *buffer in part->copyInputs) nvmtl_buffer_sync_in(buffer);
+        [cb nvmtlMarkScheduled];
+        if (!cb->_legacyKernelStart) cb->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+        nvmtl_ws_scan_pend_inc(cb);
+        const int r = nvmtl_vk_submit_begin(&part->commands, f);
+        cb->_nextSubmit++;
+        if (r) {
+            nvmtl_vk_inflight_free(f);
+            part->aheadFailed = r;
+            return;
+        }
+        part->inflight = f;
+        nvmtl_evfold_promise_part(part);
+        const unsigned long long n = atomic_fetch_add(&gsub_inflight, 1) + 1;
+        if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
+        atomic_fetch_add(&gsub_ahead, 1);
+        nvmtl_gsub_census();
+        if (cb->_largeCompositePasses >= 2 && cb->_parts.count == 1 &&
+            !part->signalEvent && !part->signals.count && nvmtl_commit_ahead_on())
+            cb->_compositeYieldEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 200000ull;
+        return;
+    }
+    nvk_cmdbuf *vks[NVMTL_SUBMIT_BATCH_MAX];
+    nvmtl_inflight *fs[NVMTL_SUBMIT_BATCH_MAX];
+    for (unsigned i = 0; i < bn; i++) {
+        fs[i] = nvmtl_vk_inflight_new();
+        if (!fs[i]) {
+            for (unsigned j = 0; j < i; j++) nvmtl_vk_inflight_free(fs[j]);
+            return;
+        }
+        vks[i] = &parts[i]->commands;
+    }
+    const double nowSec = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+    for (unsigned i = 0; i < bn; i++) {
+        for (NVMTLBuffer *buffer in parts[i]->copyInputs) nvmtl_buffer_sync_in(buffer);
+        [cbs[i] nvmtlMarkScheduled];
+        if (!cbs[i]->_legacyKernelStart) cbs[i]->_legacyKernelStart = nowSec;
+        nvmtl_ws_scan_pend_inc(cbs[i]);
+    }
+    const int r = nvmtl_vk_submit_batch_begin(vks, fs, bn);
+    for (unsigned i = 0; i < bn; i++) cbs[i]->_nextSubmit++;
+    if (r) {
+        for (unsigned i = 0; i < bn; i++) {
+            nvmtl_vk_inflight_free(fs[i]);
+            parts[i]->aheadFailed = r;
+        }
+        return;
+    }
+    for (unsigned i = 0; i < bn; i++) {
+        parts[i]->inflight = fs[i];
+        nvmtl_evfold_promise_part(parts[i]);
+    }
+    const unsigned long long n = atomic_fetch_add(&gsub_inflight, bn) + bn;
+    if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
+    atomic_fetch_add(&gsub_ahead, bn);
+    nvmtl_gsub_census();
+}
 static void nvmtl_gsub_ahead_pass1(void);
 static void nvmtl_gsub_ahead_pass(void) {
     for (int round = 0; round < 64; round++) {
@@ -1040,37 +1197,108 @@ static void nvmtl_gsub_ahead_pass(void) {
     }
 }
 static void nvmtl_gsub_ahead_pass1(void) {
+    const BOOL batchOn = nvmtl_ws_batch_enabled();
+    const unsigned cap = nvmtl_gsub_cap();
+    static int holdHost = -1;
+    if (holdHost < 0) { const char *e = getenv("NVMTL_GSUB_HOSTPTR_LIFT"); holdHost = (e && *e && *e != '0') ? 0 : 1; }
     NSMutableSet *queues = [NSMutableSet new];
     for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
         id q = cb->_queue;
         if (!q || [queues containsObject:q]) continue;
         [queues addObject:q];
         NVMTLCommandBuffer *previous = nil;
+        if (!batchOn) {
+            for (NVMTLQueueReservation *r in [cb->_queue->_reservations copy]) {
+                NVMTLCommandBuffer *b = r->buffer;
+                if (!b) continue;
+                if (previous && previous->_compositeYieldEnd && b->_committed && !b->_commitMarking &&
+                    !b->_partsRetiring && !b->_executionDone && !b->_cbError &&
+                    !b->_nextSubmit && b->_parts.count == 1 && !b->_nextPart) {
+                    NVMTLSubmissionPart *next = b->_parts[0];
+                    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    if (now < previous->_compositeYieldEnd && [next isKindOfClass:[NVMTLSubmissionPart class]] &&
+                        !next->waitEvent &&
+                        !next->signalEvent && !next->signals.count) {
+                        if (!previous->_compositeKickPending) {
+                            previous->_compositeKickPending = YES;
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, previous->_compositeYieldEnd - now),
+                                dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ nvmtl_ahead_kick(); });
+                        }
+                        break;
+                    }
+                }
+                if (![b nvmtlSubmitAhead]) break;
+                previous = b->_compositeYieldEnd ? b : nil;
+            }
+            continue;
+        }
+        // WindowServer batch submit path: coalesce consecutive ready parts across back-to-back CBs on one queue
+        // into a single vkQueueSubmit + single shared VkFence.
+        NVMTLCommandBuffer * __unsafe_unretained batchCbs[NVMTL_SUBMIT_BATCH_MAX];
+        NVMTLSubmissionPart * __unsafe_unretained batchParts[NVMTL_SUBMIT_BATCH_MAX];
+        unsigned bn = 0;
         for (NVMTLQueueReservation *r in [cb->_queue->_reservations copy]) {
             NVMTLCommandBuffer *b = r->buffer;
             if (!b) continue;
-            // Only defer the speculative walk, never the worker's normal
-            // progress. No sleep or lock wait. A delayed kick carries no
-            // command buffer, queue, event or surface across its lifetime.
-            if (previous && previous->_compositeYieldEnd && b->_committed && !b->_commitMarking &&
-                !b->_partsRetiring && !b->_executionDone && !b->_cbError &&
-                !b->_nextSubmit && b->_parts.count == 1 && !b->_nextPart) {
-                NVMTLSubmissionPart *next = b->_parts[0];
-                uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-                if (now < previous->_compositeYieldEnd && [next isKindOfClass:[NVMTLSubmissionPart class]] &&
-                    !next->waitEvent &&
-                    !next->signalEvent && !next->signals.count) {
-                    if (!previous->_compositeKickPending) {
-                        previous->_compositeKickPending = YES;
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, previous->_compositeYieldEnd - now),
-                            dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{ nvmtl_ahead_kick(); });
-                    }
+            if (b->_executionDone || b->_partsRetiring || b->_cbError || !b->_committed || b->_commitMarking) {
+                if (bn) { nvmtl_gsub_submit_batch(batchCbs, batchParts, bn); bn = 0; }
+                break;
+            }
+            if (b->_nextSubmit < b->_nextPart) b->_nextSubmit = b->_nextPart;
+            BOOL stopped = NO;
+            while (b->_nextSubmit < b->_parts.count) {
+                if (atomic_load(&gsub_inflight) + bn >= cap) { stopped = YES; break; }
+                NVMTLSubmissionPart *part = b->_parts[b->_nextSubmit];
+                if (![part isKindOfClass:[NVMTLSubmissionPart class]]) { stopped = YES; break; }
+                if (part->claimed) { stopped = YES; break; }
+                if (nvmtl_ws_scan_pend_blocks(part)) { stopped = YES; break; }
+                if (part->waitEvent) {
+                    if (!nvmtl_evfold_on() || nvmtl_evfold_promised(part->waitEvent) < part->value) { stopped = YES; break; }
+                    part->waitFolded = YES; b->_nextSubmit++; nvmtl_evfold_census(&gEvFold, "event waits ordered by the channel (no CPU hold)");
+                    continue;
+                }
+                if (!part->commands.cb) { stopped = YES; break; }
+                if (!part->encoders && !part->resources.count && !part->surfaces.count && !part->scratch.count && nvmtl_skip_empty_on()) {
+                    if (!nvmtl_evfold_on() || b->_nextSubmit + 1 >= b->_parts.count) { stopped = YES; break; }
+                    [b nvmtlMarkScheduled];
+                    if (!b->_legacyKernelStart) b->_legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+                    nvmtl_vk_cmd_abandon(&part->commands);
+                    part->aheadEmpty = YES; b->_nextSubmit++;
+                    nvmtl_evfold_promise_part(part);
+                    nvmtl_evfold_census(&gEvFoldEmpty, "empty split parts retired by the ahead pass");
+                    continue;
+                }
+                nvmtl_prepare_submission_copies(part);
+                if (holdHost && part->hasHostCopies) { stopped = YES; break; }
+                if (part->commands.in_rp || part->commands.counter_error) {
+                    if (bn) { nvmtl_gsub_submit_batch(batchCbs, batchParts, bn); bn = 0; }
+                    if (![b nvmtlSubmitAhead]) stopped = YES;
                     break;
                 }
+                // Advance _nextSubmit only once submitted; avoid duplicating the same part within a single batch.
+                BOOL alreadyQueued = NO;
+                for (unsigned k = 0; k < bn; k++) {
+                    if (batchParts[k] == part) { alreadyQueued = YES; break; }
+                }
+                if (alreadyQueued) break;
+                batchCbs[bn] = b;
+                batchParts[bn] = part;
+                bn++;
+                const BOOL isDisp = nvmtl_ws_cb_is_display(b);
+                const BOOL hasMoreParts = (b->_nextSubmit + 1 < b->_parts.count);
+                const BOOL hasSignal = (part->signalEvent != nil || part->signals.count > 0);
+                if (bn >= NVMTL_SUBMIT_BATCH_MAX || isDisp || hasMoreParts || hasSignal) {
+                    nvmtl_gsub_submit_batch(batchCbs, batchParts, bn);
+                    bn = 0;
+                    if (part->aheadFailed) { stopped = YES; break; }
+                    if (isDisp) break;
+                } else {
+                    break; // single-part CB collected; advance to next CB on this queue
+                }
             }
-            if (![b nvmtlSubmitAhead]) break;
-            previous = b->_compositeYieldEnd ? b : nil;
+            if (stopped) break;
         }
+        if (bn) nvmtl_gsub_submit_batch(batchCbs, batchParts, bn);
     }
 }
 #include "NVMTLE0Timeline.m"
@@ -1278,6 +1506,53 @@ static void nvmtl_pump_buffers(void) {
     @synchronized ([NVMTLCommandBuffer class]) {
         if (!nvmtl_pending_buffers.count) return;
         ++nvmtl_pump_generation;
+        const uint64_t batchUs = nvmtl_gsub_ahead_on() ? nvmtl_ws_batch_us() : 0;
+        if (batchUs > 0) {
+            unsigned unsub = 0;
+            BOOL deferrable = NO;
+            if (!nvmtl_pumping) {
+                deferrable = nvmtl_ws_all_pending_deferrable(&unsub);
+            } else {
+                // Worker is busy retiring an earlier frame; hold ahead-kick briefly if all newly queued
+                // unsubmitted CBs are intermediate non-display passes so they coalesce into one vkQueueSubmit.
+                BOOL anyTrigger = NO;
+                for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
+                    if (cb->_nextSubmit > 0 || cb->_nextPart > 0) continue;
+                    if (nvmtl_ws_cb_is_flush_trigger(cb)) { anyTrigger = YES; break; }
+                    unsub++;
+                }
+                deferrable = !anyTrigger && unsub > 0 && unsub < 6;
+            }
+            if (deferrable) {
+                const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                if (!g_ws_batch_deadline_ns) g_ws_batch_deadline_ns = now + batchUs * 1000ull;
+                if (now < g_ws_batch_deadline_ns) {
+                    atomic_store_explicit(&g_ws_batch_holding, 1, memory_order_release);
+                    if (!g_ws_batch_timer_armed) {
+                        g_ws_batch_timer_armed = YES;
+                        const uint64_t myGen = ++g_ws_batch_gen;
+                        const uint64_t waitNs = g_ws_batch_deadline_ns - now;
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)waitNs),
+                                       dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                            @synchronized ([NVMTLCommandBuffer class]) {
+                                if (myGen != g_ws_batch_gen) return;
+                                g_ws_batch_timer_armed = NO;
+                                g_ws_batch_deadline_ns = 0;
+                                atomic_store_explicit(&g_ws_batch_holding, 0, memory_order_release);
+                                nvmtl_pump_buffers();
+                            }
+                        });
+                    }
+                    return;
+                }
+            }
+            if (g_ws_batch_deadline_ns || g_ws_batch_timer_armed) {
+                g_ws_batch_deadline_ns = 0;
+                g_ws_batch_timer_armed = NO;
+                g_ws_batch_gen++;
+            }
+            atomic_store_explicit(&g_ws_batch_holding, 0, memory_order_release);
+        }
         if (nvmtl_pumping) {
             // the worker may be blocked on an earlier part; without this the commit is scheduled only after that wait
             if (nvmtl_commit_ahead_on() && nvmtl_gsub_ahead_on()) nvmtl_ahead_kick();
@@ -1289,6 +1564,18 @@ static void nvmtl_pump_buffers(void) {
                 nvmtl_vk_clock_refresh();
                 NSArray *batch; uint64_t generation;
                 @synchronized ([NVMTLCommandBuffer class]) {
+                    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    if (g_ws_batch_timer_armed && g_ws_batch_deadline_ns && now < g_ws_batch_deadline_ns &&
+                        nvmtl_ws_all_pending_deferrable(NULL)) {
+                        nvmtl_pumping = NO;
+                        return;
+                    }
+                    if (g_ws_batch_deadline_ns || g_ws_batch_timer_armed) {
+                        g_ws_batch_deadline_ns = 0;
+                        g_ws_batch_timer_armed = NO;
+                        g_ws_batch_gen++;
+                    }
+                    atomic_store_explicit(&g_ws_batch_holding, 0, memory_order_release);
                     if (nvmtl_gsub_ahead_on()) nvmtl_gsub_ahead_pass();
                     batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
                 }

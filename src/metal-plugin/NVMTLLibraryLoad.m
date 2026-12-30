@@ -161,17 +161,19 @@ static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
 // Writability is checked against the effective uid (AT_EACCESS): loginwindow runs with ruid 0 / euid 501, so plain
 // access() said yes for root-only folders, every write then failed and the lock screen re-translated the Memoji shaders
 // at each lock (~6 s, 10-29). The euid's own ~/Library/Caches comes before the ruid-derived confstr/TMPDIR folders.
-static BOOL nvmtl_eaccess_dir(NSString *d) {
-    if (!d) return NO;
-    [[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
-    return faccessat(AT_FDCWD, d.fileSystemRepresentation, W_OK, AT_EACCESS) == 0;
+static BOOL nvmtl_dir_writable(NSString *d) {
+    if (!d || ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    NSString *probe = [d stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d", getpid()]];
+    const BOOL ok = [[NSData data] writeToFile:probe options:0 error:nil];
+    if (ok) unlink(probe.fileSystemRepresentation);
+    return ok;
 }
 static NSString *nvmtl_aircache_dir(void) {
     static NSString *dir; static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *e = getenv("NVMTL_AIRCACHE");
         if (e) { dir = @(e); return; }
-        if (faccessat(AT_FDCWD, NVMTL_AIRCACHE_DIR, W_OK, AT_EACCESS) == 0) { dir = @NVMTL_AIRCACHE_DIR; return; }
+        if (faccessat(AT_FDCWD, NVMTL_AIRCACHE_DIR, W_OK, AT_EACCESS) == 0 && nvmtl_dir_writable(@NVMTL_AIRCACHE_DIR)) { dir = @NVMTL_AIRCACHE_DIR; return; }
         NSMutableArray<NSString *> *cand = [NSMutableArray array];
         const struct passwd *pw = getpwuid(geteuid());
         if (pw && pw->pw_dir) [cand addObject:[@(pw->pw_dir) stringByAppendingPathComponent:@"Library/Caches/nvmtl/aircache"]];
@@ -179,9 +181,14 @@ static NSString *nvmtl_aircache_dir(void) {
         if (c.count) [cand addObject:[c[0] stringByAppendingPathComponent:@"nvmtl/aircache"]];
         char ucd[PATH_MAX];
         const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
-        if (n > 0 && n <= sizeof ucd) [cand addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl/aircache"]];
+        if (n > 0 && n <= sizeof ucd) {
+            [cand addObject:[@(ucd) stringByAppendingPathComponent:@"nvmtl/aircache"]];
+            [cand addObject:[[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/aircache"]];
+        }
+        // Chromium/Electron's GPU sandbox allows writes to $TMPDIR/TemporaryItems, not to the folders above
+        [cand addObject:[[NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl/aircache"]];
         [cand addObject:[NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/aircache"]];
-        for (NSString *d in cand) if (nvmtl_eaccess_dir(d)) { dir = d; break; }
+        for (NSString *d in cand) if (nvmtl_dir_writable(d)) { dir = d; break; }
         if (!dir) { dir = cand.lastObject; nvlog("aircache: no folder writable by euid %d (%s) - nothing is cached", (int)geteuid(), dir.UTF8String); }
         else if (getuid() != geteuid()) nvlog("aircache: ruid %d euid %d - caching in %s", (int)getuid(), (int)geteuid(), dir.UTF8String);
     });
@@ -333,13 +340,6 @@ static void nvmtl_cache_touch(const char *path) {
     if (recent) return;
     if (utimes(path, NULL) != 0 && (errno == EPERM || errno == EACCES)) atomic_store(&nvmtl_touch_refused, 1);
 }
-static BOOL nvmtl_dir_writable(NSString *d) {
-    if (!d || ![[NSFileManager defaultManager] createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
-    NSString *probe = [d stringByAppendingPathComponent:[NSString stringWithFormat:@".probe-%d", getpid()]];
-    const BOOL ok = [[NSData data] writeToFile:probe options:0 error:nil];
-    if (ok) unlink(probe.fileSystemRepresentation);
-    return ok;
-}
 // A cache entry's name carries the build of the translator that made it, so after a driver update none of the older
 // entries can ever be found again: they are dead weight, and the first login after an update pays to translate
 // everything from scratch while they sit there. The folder is swept once per process, on a background queue, so no
@@ -386,6 +386,7 @@ static NSString *nvmtl_spvcache_dir(void) {
     dispatch_once(&once, ^{
         NSString *beside = [[nvmtl_aircache_dir() stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"spvcache"];
         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nvmtl/spvcache"];
+        NSString *tmpitems = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"TemporaryItems"] stringByAppendingPathComponent:@"nvmtl/spvcache"];
         // WindowServer's sandbox allows writes only inside its own named folders (…/C/WindowServer, …/T/WindowServer):
         // both folders above refused it, so it translated every CoreAnimation shader again on each boot (N-89, Tahoe).
         NSString *own = nil;
@@ -393,6 +394,7 @@ static NSString *nvmtl_spvcache_dir(void) {
           if (n > 0 && n <= sizeof ucd) own = [[@(ucd) stringByAppendingPathComponent:@(getprogname())] stringByAppendingPathComponent:@"nvmtl/spvcache"]; }
         if (nvmtl_dir_writable(beside)) dir = beside;
         else if (nvmtl_dir_writable(own)) { dir = own; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, own.UTF8String); }
+        else if (nvmtl_dir_writable(tmpitems)) { dir = tmpitems; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmpitems.UTF8String); }
         else if (nvmtl_dir_writable(tmp)) { dir = tmp; nvlog("spvcache: %s is not writable here - caching in %s", beside.UTF8String, tmp.UTF8String); }
         else nvlog("spvcache: no writable folder in this process (%s, %s) - translated shaders are not cached", beside.UTF8String, tmp.UTF8String);
     });
@@ -1386,7 +1388,8 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
         os_unfair_lock_unlock(&inflightLock);
     }
     if (group && !owner) {
-        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 15ll * NSEC_PER_SEC);
+        dispatch_group_wait(group, deadline);
         NSData *done = [nvmtl_memo() objectForKey:memoKey];
         if (!done && path) { done = [NSData dataWithContentsOfFile:path]; if (!nvmtl_is_spirv(done)) done = nil; }
         if (done) {
@@ -1398,23 +1401,31 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
             return done;
         }
     }
-    gFcMiss++;
-    NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
-    if (result) {
-        if (path && [result writeToFile:path atomically:YES]) gFcStored++;
-        if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
-        nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
-              (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
-              gFcHit, gFcMiss, gFcStored);
-        nvmtl_fc_variant_log("miss", t0, result.length, json);
+    @try {
+        // Recheck even as owner: a previous owner may have finished between our initial miss and acquiring inflightLock.
+        if (fcCacheOn) {
+            NSData *done = [nvmtl_memo() objectForKey:memoKey];
+            if (done) { gFcHit++; if (path) nvmtl_cache_touch(path.fileSystemRepresentation); return done; }
+        }
+        gFcMiss++;
+        NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+        if (result) {
+            if (path && [result writeToFile:path atomically:YES]) gFcStored++;
+            if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:memoKey cost:result.length];
+            nvlog("fc cache: miss %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+                  (unsigned long)result.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+                  gFcHit, gFcMiss, gFcStored);
+            nvmtl_fc_variant_log("miss", t0, result.length, json);
+        }
+        return result;
+    } @finally {
+        if (owner) {
+            os_unfair_lock_lock(&inflightLock);
+            [inflight removeObjectForKey:memoKey];
+            os_unfair_lock_unlock(&inflightLock);
+            dispatch_group_leave(group);
+        }
     }
-    if (owner) {
-        os_unfair_lock_lock(&inflightLock);
-        [inflight removeObjectForKey:memoKey];
-        os_unfair_lock_unlock(&inflightLock);
-        dispatch_group_leave(group);
-    }
-    return result;
 }
 
 static int nvmtl_reflect_air(NVMTLFunction *function, NSString *ll, NSString *stage,

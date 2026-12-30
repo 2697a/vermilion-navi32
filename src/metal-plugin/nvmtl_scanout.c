@@ -32,7 +32,6 @@ struct nvmtl_scan_status { uint32_t acquired, flags, front_slot, pending_slot; u
                            uint64_t presents, latched, replaced, repeats, vupdates, latch_irq, latch_poll, refused, first_latch_ns, last_latch_ns;
                            uint64_t idle_ms, watchdog_restores, storm_trips, geom_refused; struct nvmtl_scan_slot slot[3]; };
 static int nvmtl_scan_async_wait_on(void) {
-    if (access("/Library/GPUBundles/nvmtl/ws-scanout-async-wait-off", F_OK) == 0) return 0;
     static int env = -1;
     if (env < 0) {
         const char *e = getenv("NVMTL_WS_SCANOUT_ASYNC_WAIT");
@@ -41,10 +40,17 @@ static int nvmtl_scan_async_wait_on(void) {
               env ? "ON (3-slot pipelined, non-blocking on nvmtl.execution)" : "OFF (default synchronous)",
               e ? e : "unset");
     }
-    return env;
+    if (!env) return 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-scanout-async-wait-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&off, memory_order_relaxed) ? 0 : 1;
 }
 static int nvmtl_scan_direct_vram_on(void) {
-    if (access("/Library/GPUBundles/nvmtl/ws-scanout-direct-vram-off", F_OK) == 0) return 0;
     static int env = -1;
     if (env < 0) {
         const char *e = getenv("NVMTL_WS_SCANOUT_DIRECT_VRAM");
@@ -53,10 +59,17 @@ static int nvmtl_scan_direct_vram_on(void) {
               env ? "ON (zero PCIe round-trip)" : "OFF (default host import)",
               e ? e : "unset");
     }
-    return env;
+    if (!env) return 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-scanout-direct-vram-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&off, memory_order_relaxed) ? 0 : 1;
 }
 static int nvmtl_scan_direct_slot_on(void) {
-    if (access("/Library/GPUBundles/nvmtl/ws-direct-slot-off", F_OK) == 0) return 0;
     static int env = -1;
     if (env < 0) {
         const char *e = getenv("NVMTL_WS_SCANOUT_DIRECT_SLOT");
@@ -65,7 +78,15 @@ static int nvmtl_scan_direct_slot_on(void) {
               env ? "ON (single submit straight into VRAM slot)" : "OFF (2-stage _scanSrcVram copy)",
               e ? e : "unset");
     }
-    return env && nvmtl_scan_direct_vram_on();
+    if (!env) return 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-direct-slot-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    return !atomic_load_explicit(&off, memory_order_relaxed) && nvmtl_scan_direct_vram_on();
 }
 /* Metal43R: per-slot GPU scanout state for two-phase non-blocking fence wait */
 static struct {
@@ -125,6 +146,22 @@ static int nvmtl_scan_defer_drain_off(void) {
     if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
         atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
         atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-defer-drain-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&off, memory_order_relaxed);
+}
+static int nvmtl_scan_vbl_pace_off(void) {
+    static int env = -1;
+    if (env < 0) {
+        const char *e = getenv("NVMTL_WS_SCAN_PACE_OFF");
+        env = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (env == 1) return 1;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-scan-pace-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
     }
     return atomic_load_explicit(&off, memory_order_relaxed);
 }
@@ -441,7 +478,23 @@ static void nvcd_schedule_delay_locked(uint64_t delay_ns){
         pthread_mutex_unlock(&g_scan_lock);
     });
 }
-static void nvcd_schedule_locked(void){ nvcd_schedule_delay_locked(200000ull); }
+static void nvcd_schedule_for_vbl_locked(const struct nvmtl_scan_status *st){
+    if(nvmtl_scan_vbl_pace_off()){ nvcd_schedule_delay_locked(200000ull); return; }
+    uint64_t delay=500000ull;
+    if(st && st->last_latch_ns && nvcd_vbl_ns>=4000000ull && nvcd_vbl_ns<=25000000ull){
+        const uint64_t now_t=nvcd_time();
+        if(st->last_latch_ns<=now_t && (now_t-st->last_latch_ns)<nvcd_vbl_ns){
+            const uint64_t next_vbl=st->last_latch_ns+nvcd_vbl_ns;
+            if(next_vbl>now_t+700000ull){
+                delay=next_vbl-now_t-450000ull;
+                if(delay>5000000ull)delay=5000000ull;
+            } else {
+                delay=250000ull;
+            }
+        }
+    }
+    nvcd_schedule_delay_locked(delay);
+}
 static void nvcd_retry_locked(void){
     if(!nvcd_parked.seq)return;
     if(g_scan.state!=1){nvcd_cancel_locked(NVCD_RESET);return;}
@@ -451,7 +504,7 @@ static void nvcd_retry_locked(void){
     unsigned act=nvcd_latch_action(&st,nvcd_parked.slot,nvcd_time()-nvcd_parked.ready>=16000000ull);
     if(st.slot[nvcd_parked.slot].mc!=nvcd_parked_mc ||
        ((st.flags^nvcd_parked_fmt)&NVMTL_SCANST_FMT10))act=NVCD_SLOT_CHANGED;
-    if(act==NVCD_DEFER){nvcd_schedule_locked();return;}
+    if(act==NVCD_DEFER){nvcd_schedule_for_vbl_locked(&st);return;}
     if(act){nvcd_cancel_locked(act);return;}
     const uint64_t now_t=nvcd_time();
     if(!nvmtl_scan_defer_drain_off() && nvcd_consec_deferred>=2 &&
@@ -778,7 +831,7 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
                 nvcd_parked.deferred = 1;
                 nvcd_parked_mc = fresh.slot[pf->slot].mc;
                 nvcd_parked_fmt = fresh.flags;
-                nvcd_schedule_locked();
+                nvcd_schedule_for_vbl_locked(&fresh);
                 pf = NULL;
                 goto async_done;
             }
@@ -863,7 +916,7 @@ int nvmtl_vk_scanout_tracked_vram(const void *ref,uint32_t sid,void *base,uint32
         nvcd_parked.deferred=1;
         nvcd_parked_mc=fresh.slot[f->slot].mc;
         nvcd_parked_fmt=fresh.flags;
-        nvcd_schedule_locked();
+        nvcd_schedule_for_vbl_locked(&fresh);
         g_scan.next=k+1;
         f=NULL;ret=1;goto out; // retry owns the only completion
     }
@@ -1077,7 +1130,7 @@ int nvmtl_vk_scanout_direct_present(uint32_t slotIdx, uint32_t slotId, uint64_t 
         nvcd_parked.deferred = 1;
         nvcd_parked_mc = fresh.slot[slotId].mc;
         nvcd_parked_fmt = fresh.flags;
-        nvcd_schedule_locked();
+        nvcd_schedule_for_vbl_locked(&fresh);
         f = NULL;
         ret = 0;
         goto done;

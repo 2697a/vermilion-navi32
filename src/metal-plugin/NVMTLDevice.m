@@ -1052,9 +1052,12 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
 // imported the whole allocation (wiring ~12 MB for a 4K x420 video frame) on its own; opening System Settings > Wallpaper
 // made ~3 GB of allocations in 2 s in WindowServer (WP4).
 static int nvmtl_planehost_share_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("NVMTL_PLANEHOST_SHARE"); on = e && e[0] == '1'; } return on; }
-#define NVMTL_HOST_PIN_MAX    64u
-#define NVMTL_HOST_PIN_BYTES  (256ull << 20)
-#define NVMTL_HOST_PIN_TTL_NS 2000000000ull
+#define NVMTL_HOST_PIN_MAX       128u
+#define NVMTL_HOST_PIN_BYTES     (1024ull << 20)
+#define NVMTL_HOST_PIN_TTL_NS    10000000000ull
+#define NVMTL_HOST_PIN_AUX_MAX   32u
+#define NVMTL_HOST_PIN_AUX_BYTES (512ull << 20)
+#define NVMTL_HOST_PIN_AUX_TTL   5000000000ull
 typedef struct {
     CFTypeRef imp;       // retains NVMTLHostImport (which NEVER retains IOSurfaceRef)
     IOSurfaceRef surf;   // counted in nvmtl_surface_keep's CFBag; released AFTER imp
@@ -1069,15 +1072,30 @@ static unsigned g_host_pin_n;
 static size_t g_host_pin_bytes;
 static uint64_t g_host_pin_hits, g_host_pin_misses, g_host_pin_evicts;
 
+// 0 = off, 1 = WindowServer (128 slots / 1024 MiB / 10 s), 2 = Wallpaper / VTDecoder helper (32 slots / 512 MiB / 5 s)
 static int nvmtl_ws_host_pin_on(void) {
     static int env = -1;
     if (env < 0) {
         const char *me = getprogname();
         const char *e = getenv("NVMTL_WS_HOST_PIN");
-        env = (me && !strcmp(me, "WindowServer") && e && e[0] == '1') ? 1 : 0;
-        nvlog("WS host-pin: bounded LRU cache %s (NVMTL_WS_HOST_PIN=%s)", env ? "ON" : "OFF", e ? e : "unset");
+        if (e && e[0] == '0') {
+            env = 0;
+        } else if (me && !strcmp(me, "WindowServer") && e && e[0] == '1') {
+            env = 1;
+        } else if (me && (!strcmp(me, "Wallpaper") || !strcmp(me, "WallpaperAerialsExtension") ||
+                          !strcmp(me, "VTDecoderXPCService"))) {
+            env = 2;
+        } else {
+            env = 0;
+        }
+        nvlog("WS host-pin: bounded LRU cache %s (tier=%d, %u slots / %llu MiB, TTL %llu s; NVMTL_WS_HOST_PIN=%s)",
+              env ? "ON" : "OFF", env,
+              env == 2 ? NVMTL_HOST_PIN_AUX_MAX : NVMTL_HOST_PIN_MAX,
+              (unsigned long long)((env == 2 ? NVMTL_HOST_PIN_AUX_BYTES : NVMTL_HOST_PIN_BYTES) >> 20),
+              (unsigned long long)((env == 2 ? NVMTL_HOST_PIN_AUX_TTL : NVMTL_HOST_PIN_TTL_NS) / 1000000000ull),
+              e ? e : "unset");
     }
-    if (env != 1) return 0;
+    if (env == 0) return 0;
     static _Atomic uint64_t next_check;
     static _Atomic int off;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
@@ -1085,7 +1103,7 @@ static int nvmtl_ws_host_pin_on(void) {
         atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
         atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-host-pin-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
     }
-    return atomic_load_explicit(&off, memory_order_relaxed) ? 0 : 1;
+    return atomic_load_explicit(&off, memory_order_relaxed) ? 0 : env;
 }
 // Destruction-order invariant: drop NVMTLHostImport (destroys VkBuffer/VA) strictly BEFORE releasing IOSurfaceRef.
 static void nvmtl_host_pin_release_slots(NVMTLHostPinSlot *ev, unsigned nev) {
@@ -1096,12 +1114,13 @@ static void nvmtl_host_pin_release_slots(NVMTLHostPinSlot *ev, unsigned nev) {
 }
 static void nvmtl_host_pin_sweep(void) {
     const int on = nvmtl_ws_host_pin_on();
+    const uint64_t ttl = (on == 2) ? NVMTL_HOST_PIN_AUX_TTL : NVMTL_HOST_PIN_TTL_NS;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     NVMTLHostPinSlot ev[NVMTL_HOST_PIN_MAX];
     unsigned nev = 0;
     pthread_mutex_lock(&g_host_pin_lock);
     for (unsigned i = 0; i < g_host_pin_n; ) {
-        if (!on || (now > g_host_pin[i].lastNs && now - g_host_pin[i].lastNs > NVMTL_HOST_PIN_TTL_NS)) {
+        if (!on || (now > g_host_pin[i].lastNs && now - g_host_pin[i].lastNs > ttl)) {
             g_host_pin_bytes -= g_host_pin[i].span;
             ev[nev++] = g_host_pin[i];
             g_host_pin[i] = g_host_pin[--g_host_pin_n];
@@ -1121,8 +1140,11 @@ static void nvmtl_host_pin_count_held(CFMutableBagRef held) {
     pthread_mutex_unlock(&g_host_pin_lock);
 }
 static unsigned nvmtl_host_pin_insert_locked(NVMTLHostImport *imp, IOSurfaceRef surf, uint32_t sid,
-                                             void *base, size_t span, uint64_t now,
+                                             void *base, size_t span, uint64_t now, int tier,
                                              NVMTLHostPinSlot *ev, unsigned evCap) {
+    const unsigned maxSlots = (tier == 2) ? NVMTL_HOST_PIN_AUX_MAX : NVMTL_HOST_PIN_MAX;
+    const size_t maxBytes = (tier == 2) ? NVMTL_HOST_PIN_AUX_BYTES : NVMTL_HOST_PIN_BYTES;
+    const uint64_t ttl = (tier == 2) ? NVMTL_HOST_PIN_AUX_TTL : NVMTL_HOST_PIN_TTL_NS;
     unsigned nev = 0;
     for (unsigned i = 0; i < g_host_pin_n; i++) {
         if (g_host_pin[i].sid == sid && g_host_pin[i].base == base && g_host_pin[i].span == span) {
@@ -1131,7 +1153,7 @@ static unsigned nvmtl_host_pin_insert_locked(NVMTLHostImport *imp, IOSurfaceRef 
         }
     }
     for (unsigned i = 0; i < g_host_pin_n && nev < evCap; ) {
-        if (now > g_host_pin[i].lastNs && now - g_host_pin[i].lastNs > NVMTL_HOST_PIN_TTL_NS) {
+        if (now > g_host_pin[i].lastNs && now - g_host_pin[i].lastNs > ttl) {
             g_host_pin_bytes -= g_host_pin[i].span;
             ev[nev++] = g_host_pin[i];
             g_host_pin[i] = g_host_pin[--g_host_pin_n];
@@ -1141,7 +1163,7 @@ static unsigned nvmtl_host_pin_insert_locked(NVMTLHostImport *imp, IOSurfaceRef 
         }
     }
     while (g_host_pin_n && nev < evCap &&
-           (g_host_pin_n >= NVMTL_HOST_PIN_MAX || g_host_pin_bytes + span > NVMTL_HOST_PIN_BYTES)) {
+           (g_host_pin_n >= maxSlots || g_host_pin_bytes + span > maxBytes)) {
         unsigned oldest = 0;
         for (unsigned i = 1; i < g_host_pin_n; i++) {
             if (g_host_pin[i].lastNs < g_host_pin[oldest].lastNs) oldest = i;
@@ -1151,7 +1173,7 @@ static unsigned nvmtl_host_pin_insert_locked(NVMTLHostImport *imp, IOSurfaceRef 
         g_host_pin[oldest] = g_host_pin[--g_host_pin_n];
         g_host_pin_evicts++;
     }
-    if (g_host_pin_n < NVMTL_HOST_PIN_MAX && g_host_pin_bytes + span <= NVMTL_HOST_PIN_BYTES) {
+    if (g_host_pin_n < maxSlots && g_host_pin_bytes + span <= maxBytes) {
         g_host_pin[g_host_pin_n].imp = CFBridgingRetain(imp);
         g_host_pin[g_host_pin_n].surf = (IOSurfaceRef)CFRetain(surf);
         g_host_pin[g_host_pin_n].sid = sid;
@@ -1167,7 +1189,8 @@ static unsigned nvmtl_host_pin_insert_locked(NVMTLHostImport *imp, IOSurfaceRef 
 static NVMTLHostImport *nvmtl_host_import_get(IOSurfaceRef surf, void *base, size_t span, int isMultiPlane)
 {
     const uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
-    const int pinOn = nvmtl_ws_host_pin_on() && span && span <= (64ull << 20);
+    const int pinTier = nvmtl_ws_host_pin_on();
+    const int pinOn = pinTier && span && span <= (96ull << 20);
     const uint64_t now = pinOn ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
     if (pinOn) {
         NVMTLHostImport *hit = nil;
@@ -1192,7 +1215,7 @@ static NVMTLHostImport *nvmtl_host_import_get(IOSurfaceRef surf, void *base, siz
         if (pinOn) {
             NVMTLHostPinSlot ev[NVMTL_HOST_PIN_MAX];
             pthread_mutex_lock(&g_host_pin_lock);
-            unsigned nev = nvmtl_host_pin_insert_locked(imp, surf, sid, base, span, now, ev, NVMTL_HOST_PIN_MAX);
+            unsigned nev = nvmtl_host_pin_insert_locked(imp, surf, sid, base, span, now, pinTier, ev, NVMTL_HOST_PIN_MAX);
             pthread_mutex_unlock(&g_host_pin_lock);
             if (nev) nvmtl_host_pin_release_slots(ev, nev);
         }
@@ -1206,7 +1229,7 @@ static NVMTLHostImport *nvmtl_host_import_get(IOSurfaceRef surf, void *base, siz
         NVMTLHostPinSlot ev[NVMTL_HOST_PIN_MAX];
         pthread_mutex_lock(&g_host_pin_lock);
         g_host_pin_misses++;
-        unsigned nev = nvmtl_host_pin_insert_locked(imp, surf, sid, base, span, now, ev, NVMTL_HOST_PIN_MAX);
+        unsigned nev = nvmtl_host_pin_insert_locked(imp, surf, sid, base, span, now, pinTier, ev, NVMTL_HOST_PIN_MAX);
         pthread_mutex_unlock(&g_host_pin_lock);
         if (nev) nvmtl_host_pin_release_slots(ev, nev);
     }
@@ -1279,7 +1302,14 @@ static BOOL nvmtl_gpu_out_allowed(IOSurfaceRef surface) {
         }
         if (strcmp(value, "1")) return NO;
     }
-    return access("/Library/GPUBundles/nvmtl/gpu-out-off", F_OK) != 0;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/gpu-out-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    return atomic_load_explicit(&off, memory_order_relaxed) ? NO : YES;
 }
 // Controlled 4K VRAM tiled CoreDisplay Assembly (Metal39R, Sub-item 1B).
 // Active in WindowServer ONLY when b175/b174 debug.phxbo_ws_pid==getpid() and not killed via
@@ -1289,7 +1319,14 @@ static BOOL nvmtl_ws_assembly_allowed(IOSurfaceRef surface) {
     if (!surface) return NO;
     const char *value = getenv("NVMTL_WS_COMPOSITE_TILED");
     if (value && !strcmp(value, "0")) return NO;
-    if (access("/Library/GPUBundles/nvmtl/ws-composite-tiled-off", F_OK) == 0) return NO;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-composite-tiled-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&off, memory_order_relaxed)) return NO;
     if (value && !strcmp(value, "probe")) {
         CFTypeRef probe = IOSurfaceCopyValue(surface, CFSTR("NVMTLHiDPIProbe"));
         BOOL allowed = probe && CFEqual(probe, kCFBooleanTrue);
@@ -1305,7 +1342,14 @@ static BOOL nvmtl_ws_assembly_allowed(IOSurfaceRef surface) {
 // via /Library/GPUBundles/nvmtl/ws-capture-gpu-out-off. Never applies to CoreDisplay Scanout.
 static BOOL nvmtl_ws_capture_gpu_out_allowed(IOSurfaceRef surface) {
     if (!surface) return NO;
-    if (access("/Library/GPUBundles/nvmtl/ws-capture-gpu-out-off", F_OK) == 0) return NO;
+    static _Atomic uint64_t next_check;
+    static _Atomic int off;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (now >= atomic_load_explicit(&next_check, memory_order_relaxed)) {
+        atomic_store_explicit(&next_check, now + 1000000000ull, memory_order_relaxed);
+        atomic_store_explicit(&off, access("/Library/GPUBundles/nvmtl/ws-capture-gpu-out-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+    }
+    if (atomic_load_explicit(&off, memory_order_relaxed)) return NO;
     const char *value = getenv("NVMTL_WS_CAPTURE_GPU_OUT");
     if (!value) return NO;
     if (!strcmp(value, "probe")) {
@@ -1445,15 +1489,18 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, MTLTextureDescriptor *d, 
                 if (!t->_planeHostOn) {
                     t->_planeHost = hb; t->_planeHostOn = YES; t->_planeOff = poff; t->_planeRow = row;
                     const uint32_t pbpp = bpp ? bpp : 4;
+                    const char *me = getprogname();
+                    const BOOL vtGpuOut = me && !strcmp(me, "VTDecoderXPCService") && nvmtl_gpu_out_allowed(surf);
                     if (wsWritable && !a8 && !t->_drawable && (pbpp == 1 || pbpp == 2 || pbpp == 4) &&
                         row <= UINT32_MAX && (row % pbpp) == 0 && (poff % pbpp) == 0 &&
                         IOSurfaceGetWidthOfPlane(surf, plane) == w && sh == h &&
                         IOSurfaceGetBytesPerElementOfPlane(surf, plane) == pbpp &&
-                        nvmtl_ws_capture_gpu_out_allowed(surf)) {
+                        (nvmtl_ws_capture_gpu_out_allowed(surf) || vtGpuOut)) {
                         t->_gpuOut = YES;
                         static unsigned saidGo;
                         if (saidGo++ < 8)
-                            nvlog("WS capture GPU-out (multi-plane): sid %u plane %lu %ux%u bpp %u pitch %zu off %zu",
+                            nvlog("%s GPU-out (multi-plane): sid %u plane %lu %ux%u bpp %u pitch %zu off %zu",
+                                  vtGpuOut ? "VTDecoder" : "WS capture",
                                   (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, w, h, pbpp, row, poff);
                     }
                 }
@@ -1597,7 +1644,14 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, MTLTextureDescriptor *d, 
                 int drawTiledNow = 0;
                 if (drawTiledEnv == 2) drawTiledNow = 1;
                 else if (drawTiledEnv == 1) {
-                    if (access("/Library/GPUBundles/nvmtl/drawable-tiled-off", F_OK) != 0) drawTiledNow = 1;
+                    static _Atomic uint64_t dtNextCheck;
+                    static _Atomic int dtOff;
+                    const uint64_t dtNow = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+                    if (dtNow >= atomic_load_explicit(&dtNextCheck, memory_order_relaxed)) {
+                        atomic_store_explicit(&dtNextCheck, dtNow + 1000000000ull, memory_order_relaxed);
+                        atomic_store_explicit(&dtOff, access("/Library/GPUBundles/nvmtl/drawable-tiled-off", F_OK) == 0 ? 1 : 0, memory_order_relaxed);
+                    }
+                    if (!atomic_load_explicit(&dtOff, memory_order_relaxed)) drawTiledNow = 1;
                     else {
                         const char *me = getprogname();
                         if (me && *me) {
@@ -1794,6 +1848,11 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, MTLTextureDescriptor *d, 
     WSShape shape;
     if (!plane && bpp==4 && !a8 && nvmtl_ws_copy_source(t,surf,d,w,h,vkf,&shape))
         return nvmtl_ws_create(t,shape,stex);
+    if (t->_planeHostOn && !a8 && !t->_drawable && surf && IOSurfaceGetPlaneCount(surf) > 1 &&
+        getprogname() && !strcmp(getprogname(), "WindowServer")) {
+        int placed = 0;
+        return nvmtl_vk_image_create_ws_surf(w, h, vkf, bpp ? bpp : 4, 0, 1, stex, 2u, 1u, &t->_i, &placed);
+    }
     return nvmtl_vk_image_create_typed(w, h, vkf, bpp, a8, 1, stex, 2u, 1u, &t->_i);
 }
 

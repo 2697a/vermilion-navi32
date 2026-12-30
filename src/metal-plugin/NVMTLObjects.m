@@ -1284,7 +1284,10 @@ static unsigned nvmtl_surface_import(NVMTLCommandBuffer *cb,NVMTLTexture *t,BOOL
                     static unsigned n; if (n++ < 6 || n % 2000 == 0) nvlog("B-02 plane-in #%u: surface %u %ux%u GPU-copied in its command buffer", n, (unsigned)IOSurfaceGetID(r->_surf), r->_i.w, r->_i.h);
                     return NVCT_BATCH;
                 }
-            } else if (!reload && (r->_i.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || fresh)
+            } else if (!reload && (r->_i.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                                   (r->_i.layout == VK_IMAGE_LAYOUT_UNDEFINED && !r->_surfSynced && !r->_surfRecording &&
+                                    !(cb->_surfDirty && [cb->_surfDirty containsObject:r])) ||
+                                   fresh)
                        && !(cb->_surfGpuIn && [cb->_surfGpuIn containsObject:r])) {
                 int _st_hint = 0;
                 if (nvmtl_ws_subtrace_active() && r->_surf) {
@@ -4218,11 +4221,37 @@ static inline int nvmtl_index_arguments_valid(const nvk_buffer *,size_t);
 - (void)useHeap:(id<MTLHeap>)h {}
 - (void)useHeap:(id<MTLHeap>)h stages:(MTLRenderStages)st {}
 - (void)sampleCountersInBuffer:(id)sb atSampleIndex:(NSUInteger)i withBarrier:(BOOL)b { nvmtl_sample_counter(_cb, sb, i, self, b); }
-- (void)textureBarrier {
+// A barrier on the pass's own render targets: later draws sample what the clear and earlier draws wrote.
+// Vulkan allows only barriers a render pass declares for itself, and ours declares none for a sampled
+// read of an attachment (e.g. macOS 26 RenderBox icon renderer). End the pass, emit the barrier outside,
+// and resume with every attachment loaded.
+- (void)nvmtlBarrierOnTargets:(BOOL)targets {
 #if NVMTL_WS_TRANSFER
     n28_exclude(self);
 #endif
-    nvmtl_vk_cmd_barrier(&_cb->_c); }
+    if (targets && _begun && _ps) {
+        const BOOL resumeVisibility = _visActive;
+        if (resumeVisibility) [self nvmtlCloseVisibility];
+        nvmtl_vk_cmd_end_render(&_cb->_c);
+        nvmtl_vk_cmd_barrier(&_cb->_c);
+        if (![self nvmtlBeginPassLoad:NVMTL_LOAD_ALL]) {
+            if (resumeVisibility) [self nvmtlVisibilityError:@"visibility: cannot resume render-target barrier interval"];
+            _begun = NO;
+            return;
+        }
+        if (resumeVisibility) {
+            _visPending = YES;
+            [self nvmtlBeginVisibility];
+        }
+        nvmtl_vk_cmd_set_cull(&_cb->_c, _cull);
+        if (_hasVP) nvmtl_vk_cmd_set_viewport(&_cb->_c, _vp[0], _vp[1], _vp[2], _vp[3], _vp[4], _vp[5]);
+        if (_hasSC) nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)_sc[0], (int32_t)_sc[1], _sc[2], _sc[3]);
+        [self nvmtlApplyDepthStencil];
+        return;
+    }
+    nvmtl_vk_cmd_barrier(&_cb->_c);
+}
+- (void)textureBarrier { [self nvmtlBarrierOnTargets:YES]; }
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)st {}
 - (void)waitForFence:(id<MTLFence>)f beforeStages:(MTLRenderStages)st {
 #if NVMTL_WS_TRANSFER
@@ -4230,15 +4259,18 @@ static inline int nvmtl_index_arguments_valid(const nvk_buffer *,size_t);
 #endif
     nvmtl_vk_cmd_barrier(&_cb->_c); }
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
-#if NVMTL_WS_TRANSFER
-    n28_exclude(self);
-#endif
-    nvmtl_vk_cmd_barrier(&_cb->_c); }
+    [self nvmtlBarrierOnTargets:(scope & MTLBarrierScopeRenderTargets) != 0];
+}
 - (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained [])r count:(NSUInteger)n afterStages:(MTLRenderStages)a beforeStages:(MTLRenderStages)b {
-#if NVMTL_WS_TRANSFER
-    n28_exclude(self);
-#endif
-    nvmtl_vk_cmd_barrier(&_cb->_c); }
+    BOOL targets = NO;
+    for (NSUInteger i = 0; i < n && !targets; i++) {
+        if (![(id)r[i] isKindOfClass:[NVMTLTexture class]]) continue;
+        nvk_image *img = [(NVMTLTexture *)r[i] nvi];
+        targets = img == _pass.ds;
+        for (uint32_t k = 0; k < NVMTL_NCOL && !targets; k++) targets = img == _pass.col[k];
+    }
+    [self nvmtlBarrierOnTargets:targets];
+}
 - (void)drawPrimitives:(MTLPrimitiveType)type indirectBuffer:(id<MTLBuffer>)buf indirectBufferOffset:(NSUInteger)off {
     NVMTLBuffer *nb = (NVMTLBuffer *)buf;
     if (!nb) { nvlog("drawPrimitives:indirectBuffer: nil"); return; }
@@ -6012,6 +6044,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
     [self nvmtlSubmitWithEvents];
     nvmtl_ws_capture_wait(self);   // NVMTLWSCapture.m: a WindowServer capture is read on the CPU right after its commit
     if (!nvmtl_commit_nowait && nvmtl_ws_screen_wait_on() && nvmtl_cb_writes_screen(self)) {
+        nvmtl_ws_batch_flush_now();
         const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         [_completionCondition lock];
         while (!_completionReady) [_completionCondition wait];
@@ -6103,13 +6136,13 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
 - (CFTimeInterval)kernelStartTime { return _legacyKernelStart; }
 - (CFTimeInterval)kernelEndTime { return _legacyKernelEnd; }
 - (void)waitUntilCompleted {
-    _nWait++; [_completionCondition lock];
+    _nWait++; nvmtl_ws_batch_flush_now(); [_completionCondition lock];
     while (!_completionReady) [_completionCondition wait];
     [_completionCondition unlock];
     dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
 }
 - (void)waitUntilScheduled {
-    _nWait++; [_completionCondition lock];
+    _nWait++; nvmtl_ws_batch_flush_now(); [_completionCondition lock];
     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
     [_completionCondition unlock];
     dispatch_group_wait(_scheduledGroup, DISPATCH_TIME_FOREVER);
