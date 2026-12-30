@@ -171,6 +171,8 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxpt_reclaim);
         sysctl_register_oid(&sysctl__debug_phxpt_keep);
         sysctl_register_oid(&sysctl__debug_phxpt_stat);
+        sysctl_register_oid(&sysctl__debug_phxvm_pt_clflush);
+        sysctl_register_oid(&sysctl__debug_phxvm_lazy_flush);
         sysctl_register_oid(&sysctl__debug_phxmtype);
         sysctl_register_oid(&sysctl__debug_phxshot);
         sysctl_register_oid(&sysctl__debug_phxedid);
@@ -316,6 +318,11 @@ IOReturn IOAccelPhxNativeClient::clientClose() {
     if (lock)
         IOLockLock(lock);
     closing = true;
+    for (int w = 0; lock && w < 5000 && mapInFlight > 0; w++) {
+        IOLockUnlock(lock);
+        IOSleep(1);
+        IOLockLock(lock);
+    }
     if (idle && !leaked)
         freeAll();
     else if (!idle && !leaked) {
@@ -412,13 +419,17 @@ IOReturn IOAccelPhxNativeClient::doSurfGpuMark(IOExternalMethodArguments *a) {
         if (!s) return kIOReturnSuccess;
         if (!OSCompareAndSwapPtr(nullptr, s, &accel)) s->release();
     }
-    const OSSymbol *fn = OSSymbol::withCStringNoCopy("nvSurfVram");
-    if (!fn) return kIOReturnSuccess;
+    static OSSymbol *fn;
+    if (!fn) {
+        OSSymbol *sym = const_cast<OSSymbol *>(OSSymbol::withCStringNoCopy("nvSurfVram"));
+        if (!sym) return kIOReturnSuccess;
+        if (!OSCompareAndSwapPtr(nullptr, sym, &fn))
+            sym->release();
+    }
     NVRMSurfShareEsc e = {};
     e.version = NVRM_SURFSHARE_VERSION; e.surfaceID = static_cast<uint32_t>(a->scalarInput[0]); e.plane = plane;
     e.status = NVRM_SS_OFF;
     const IOReturn r = accel->callPlatformFunction(fn, false, &e, current_task(), reinterpret_cast<void *>(static_cast<uintptr_t>(NVRM_ESC_SURF_DIRTY)), nullptr);
-    fn->release();
     a->scalarOutput[0] = r == kIOReturnSuccess ? e.status : NVRM_SS_OFF;
     return kIOReturnSuccess;
 }
@@ -433,10 +444,15 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
         return wr;
     }
 
+    ReleaseBag bag{};
     const uint64_t t0 = phxNowNs();
     IOLockLock(lock);
     const uint64_t t1 = phxNowNs();
-    reap();
+    // Skip entry reap() on latency-sensitive render/scanout/query selectors so SUBMIT and SCAN_PRESENT/STATUS never
+    // inherit deferred unmap latency. Resource-management paths still drain up to kReapBudget items.
+    if (selector == PHXN_SEL_BOCREATE || selector == PHXN_SEL_BOFREE ||
+        selector == PHXN_SEL_GEMVA || selector == PHXN_SEL_BOIMPORTHOST)
+        reap(kReapBudget, &bag);
     IOReturn r;
     if (closing || leaked) {
         r = kIOReturnNotOpen;
@@ -447,10 +463,10 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
         case PHXN_SEL_HELLO:     r = doHello(a); break;
         case PHXN_SEL_QUERYINFO: r = doQueryInfo(a); break;
         case PHXN_SEL_READREGS:  r = doReadRegs(a); break;
-        case PHXN_SEL_BOCREATE:  r = doBoCreate(a); break;
-        case PHXN_SEL_BOFREE:    r = doBoFree(a); break;
-        case PHXN_SEL_BOIMPORTHOST: r = doBoImportHost(a); break;
-        case PHXN_SEL_GEMVA:     r = doGemVa(a); break;
+        case PHXN_SEL_BOCREATE:  r = doBoCreate(a, &bag); break;
+        case PHXN_SEL_BOFREE:    r = doBoFree(a, &bag); break;
+        case PHXN_SEL_BOIMPORTHOST: r = doBoImportHost(a, &bag); break;
+        case PHXN_SEL_GEMVA:     r = doGemVa(a, &bag); break;
         case PHXN_SEL_CTX:       r = doCtx(a); break;
         case PHXN_SEL_SUBMIT:    r = doSubmit(a); break;
         case PHXN_SEL_DBG_SMU:   r = doDbgSmu(a); break;
@@ -476,6 +492,7 @@ IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMet
     const uint64_t t2 = phxNowNs();
     IOLockUnlock(lock);
     phxCallNote(selector < 64 ? selector : 63, t1 - t0, t2 - t1);
+    bag.drain();
     return r;
 }
 
@@ -564,7 +581,7 @@ IOReturn IOAccelPhxNativeClient::boRefused(int cause, uint64_t size, uint64_t do
     return r;
 }
 
-IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
+IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a, ReleaseBag *bag) {
     if (!shape(a, 0, 4, sizeof(phxn_gem_create_in), 0))
         return kIOReturnBadArgument;
     const phxn_gem_create_in *in = static_cast<const phxn_gem_create_in *>(a->structureInput);
@@ -710,39 +727,62 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
         }
         OSIncrementAtomic64(&gVramFallbacks);
     }
-    if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
-        if (visUsed + size <= kVisTotal) {
-            domain = 4;
-            bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
-            pool = &visUsed;
-        } else if ((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
-                   hiUsed + size <= kHiTotal) {
-            domain = 4;
-            bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
-            pool = &hiUsed;
-        } else if (size <= kGttMaxBo && gttUsed + size <= kGttCap) {
-            // b70: the visible budget is full and the hi pool refuses CPU access: place it as GTT (every BO is system
-            // memory here, so the bytes are the same) instead of refusing. amdgpu would evict or fall back too; refusing
-            // made RADV fail allocations in processes that already hold 256 MiB visible (Chrome's GPU process: AV1 decode
-            // contexts, then a teardown trap). debug.phxvm counts these.
-            OSIncrementAtomic(&gBoVisToGtt);
-            domain = 2;
-            bits = PHXN_PLACED_ZEROED;
-            pool = &gttUsed;
-        } else {
-            return boRefused((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) ? 1 : 0, size, d, f, kIOReturnNoMemory);
+    auto pickSysPool = [&](bool countFallback, uint32_t *outDomain, uint32_t *outBits,
+                           uint64_t **outPool, int *outCause) -> bool {
+        if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
+            if (visUsed + size <= kVisTotal) {
+                *outDomain = 4;
+                *outBits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
+                *outPool = &visUsed;
+                return true;
+            }
+            if ((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
+                hiUsed + size <= kHiTotal) {
+                *outDomain = 4;
+                *outBits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
+                *outPool = &hiUsed;
+                return true;
+            }
+            if (size <= kGttMaxBo && gttUsed + size <= kGttCap) {
+                // b70: the visible budget is full and the hi pool refuses CPU access: place it as GTT (every BO is system
+                // memory here, so the bytes are the same) instead of refusing. amdgpu would evict or fall back too; refusing
+                // made RADV fail allocations in processes that already hold 256 MiB visible (Chrome's GPU process: AV1 decode
+                // contexts, then a teardown trap). debug.phxvm counts these.
+                if (countFallback) OSIncrementAtomic(&gBoVisToGtt);
+                *outDomain = 2;
+                *outBits = PHXN_PLACED_ZEROED;
+                *outPool = &gttUsed;
+                return true;
+            }
+            *outCause = (f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) ? 1 : 0;
+            return false;
         }
-    } else {
-        if (size > kGttMaxBo || gttUsed + size > kGttCap)
-            return boRefused(2, size, d, f, kIOReturnNoMemory);
-        domain = 2;
-        bits = PHXN_PLACED_ZEROED;
-        pool = &gttUsed;
+        if (size > kGttMaxBo || gttUsed + size > kGttCap) {
+            *outCause = 2;
+            return false;
+        }
+        *outDomain = 2;
+        *outBits = PHXN_PLACED_ZEROED;
+        *outPool = &gttUsed;
+        return true;
+    };
+
+    int cause = 0;
+    if (!pickSysPool(false, &domain, &bits, &pool, &cause)) {
+        if (deferred) reap(~0u, bag);
+        if (!pickSysPool(false, &domain, &bits, &pool, &cause))
+            return boRefused(cause, size, d, f, kIOReturnNoMemory);
     }
 
     uint32_t h = 1;
     while (h < PHXN_MAX_BOS && bos[h].md)
         h++;
+    if (h >= PHXN_MAX_BOS && deferred) {
+        reap(~0u, bag);
+        h = 1;
+        while (h < PHXN_MAX_BOS && bos[h].md)
+            h++;
+    }
     if (h >= PHXN_MAX_BOS)
         return boRefused(3, size, d, f, kIOReturnNoResources);
 
@@ -750,49 +790,89 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
     // Handed to IOBufferMemoryDescriptor, RADV's 64 KiB..2 MiB alignment made every allocation PHYSICALLY CONTIGUOUS
     // (XNU allocates an alignment above the page size with kmem_alloc_contig): once memory was fragmented, every
     // buffer of 8 MiB or more failed after a 400 ms search, and each Metal app spent ~0.8 s at launch (2026-10-21).
+    // Drop per-client lock across the blocking kernel allocation + bzero so sibling WindowServer threads never stall.
     (void)align;
+    IOLockUnlock(lock);
     const uint64_t t0 = phxNowNs();
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, PAGE_SIZE);
+    const uint64_t t1 = phxNowNs();
+    if (md) {
+        int zmode = gBoZero;
+        if (zmode == 3 && (gBoN & 63) == 0)
+            zmode = 2;
+        if (zmode == 2) {
+            const uint64_t *w = static_cast<const uint64_t *>(md->getBytesNoCopy());
+            for (uint64_t pg = 0; pg < size / 4096; pg++) {
+                uint64_t acc = 0;
+                for (uint32_t k = 0; k < 512; k++)
+                    acc |= w[pg * 512 + k];
+                if (acc) {
+                    OSIncrementAtomic64(&gBoDirtyPages);
+                    if (gBoZero == 3)
+                        gBoZero = 1;
+                }
+            }
+            OSAddAtomic64(static_cast<SInt64>(size / 4096), &gBoCheckedPages);
+        }
+        if (zmode == 1 || zmode == 2)
+            bzero(md->getBytesNoCopy(), size);
+        OSIncrementAtomic64(&gBoN);
+        OSAddAtomic64(static_cast<SInt64>(size), &gBoBytesAll);
+        OSAddAtomic64(static_cast<SInt64>(t1 - t0), &gBoAllocNs);
+        OSAddAtomic64(static_cast<SInt64>(phxNowNs() - t1), &gBoZeroNs);
+    }
+    IOLockLock(lock);
+    if (closing || leaked) {
+        if (md) bag->push(md, false);
+        return kIOReturnNotOpen;
+    }
     if (!md)
         return boRefused(4, size, d, f, kIOReturnNoMemory);
-    const uint64_t t1 = phxNowNs();
-    int zmode = gBoZero;
-    if (zmode == 3 && (gBoN & 63) == 0)
-        zmode = 2;
-    if (zmode == 2) {
-        const uint64_t *w = static_cast<const uint64_t *>(md->getBytesNoCopy());
-        for (uint64_t pg = 0; pg < size / 4096; pg++) {
-            uint64_t acc = 0;
-            for (uint32_t k = 0; k < 512; k++)
-                acc |= w[pg * 512 + k];
-            if (acc) {
-                OSIncrementAtomic64(&gBoDirtyPages);
-                if (gBoZero == 3)
-                    gBoZero = 1;
-            }
+    if (!pickSysPool(true, &domain, &bits, &pool, &cause)) {
+        if (deferred) reap(~0u, bag);
+        if (!pickSysPool(true, &domain, &bits, &pool, &cause)) {
+            bag->push(md, false);
+            return boRefused(cause, size, d, f, kIOReturnNoMemory);
         }
-        OSAddAtomic64(static_cast<SInt64>(size / 4096), &gBoCheckedPages);
     }
-    if (zmode == 1 || zmode == 2)
-        bzero(md->getBytesNoCopy(), size);
-    OSIncrementAtomic64(&gBoN);
-    OSAddAtomic64(static_cast<SInt64>(size), &gBoBytesAll);
-    OSAddAtomic64(static_cast<SInt64>(t1 - t0), &gBoAllocNs);
-    OSAddAtomic64(static_cast<SInt64>(phxNowNs() - t1), &gBoZeroNs);
+    h = 1;
+    while (h < PHXN_MAX_BOS && bos[h].md)
+        h++;
+    if (h >= PHXN_MAX_BOS && deferred) {
+        reap(~0u, bag);
+        h = 1;
+        while (h < PHXN_MAX_BOS && bos[h].md)
+            h++;
+    }
+    if (h >= PHXN_MAX_BOS) {
+        bag->push(md, false);
+        return boRefused(3, size, d, f, kIOReturnNoResources);
+    }
     *pool += size;
     OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[pool == &visUsed ? 0 : pool == &hiUsed ? 1 : 2]);
     bos[h] = Bo{md, size, domain, bits, static_cast<uint8_t *>(md->getBytesNoCopy()), false};
     return reply(h);
 }
 
-IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
+IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a, ReleaseBag *bag) {
     if (!shape(a, 1, 0, 0, 0))
         return kIOReturnBadArgument;
     uint32_t h = static_cast<uint32_t>(a->scalarInput[0]);
     Bo *b = findBo(h);
     if (!b)
         return kIOReturnNotFound;
+    for (int w = 0; w < 5000 && b && b->mapping > 0; w++) {
+        IOLockUnlock(lock);
+        IODelay(100);
+        IOLockLock(lock);
+        if (closing || leaked) return kIOReturnNotOpen;
+        b = findBo(h);
+    }
+    if (!b)
+        return kIOReturnNotFound;
+    if (b->mapping > 0)
+        return kIOReturnTimeout;
     // the GPU may still be running work that reads this BO, and a mapping left behind would keep its freed pages
     // reachable. b52: unless it is a scanout slot, the release waits for this client's last submission off the lock:
     // it is recorded here and finished by reap() once that seqno retired (handle, pages and maps stay until then)
@@ -805,23 +885,53 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     }
     if (!waitGpuPastLast("BO free"))
         return kIOReturnTimeout;   // kept whole (mapped, pages wired): a leak beats the GPU reading freed pages
+    const uint64_t retiredSeq = lastSeq;
     if (b->scanSlot && owner->scanHeldBy(this)) {   // its slot may be on screen: the console goes back up first
         owner->scanRelease(this, nullptr);
         scanUnbind();
     }
-    finishFree(h);
+    finishFree(h, bag, retiredSeq);
     return kIOReturnSuccess;
 }
 
-void IOAccelPhxNativeClient::finishFree(uint32_t h) {
+void IOAccelPhxNativeClient::unmapSlotLocked(int i, uint32_t h) {
+    const uint64_t uVa = maps[i].va;
+    const uint64_t uSize = maps[i].size;
+    const uint32_t curVmid = vmid;
+    if (!curVmid || !owner) {
+        maps[i].used = false;
+        return;
+    }
+    // b180: pin map slot and BO while dropping per-client lock across vmUnmap so sibling WindowServer
+    // threads (SUBMIT / SCAN_PRESENT / WAITSEQ) never stall behind 45 ms 64 MiB page-table unmaps.
+    maps[i].mapping = true;
+    if (h && h < PHXN_MAX_BOS) bos[h].mapping++;
+    mapInFlight++;
+    IOLockUnlock(lock);
+    owner->vmUnmap(curVmid, uVa, uSize);
+    IOLockLock(lock);
+    mapInFlight--;
+    if (h && h < PHXN_MAX_BOS && bos[h].mapping > 0) bos[h].mapping--;
+    maps[i].mapping = false;
+    maps[i].used = false;
+}
+
+void IOAccelPhxNativeClient::finishFree(uint32_t h, ReleaseBag *bag, uint64_t retiredSeq) {
     Bo *b = &bos[h];
-    for (int i = 0; i < kMaxMaps; i++)
-        if (maps[i].used && maps[i].handle == h) {
+    if (!b->md)
+        return;
+    b->mapping++;
+    mapInFlight++;
+    for (int i = 0; i < kMaxMaps; i++) {
+        if (maps[i].used && maps[i].handle == h && !maps[i].mapping) {
             if (maps[i].unmapSeq) { maps[i].unmapSeq = 0; deferred--; }
-            maps[i].used = false;
-            if (vmid)
-                owner->vmUnmap(vmid, maps[i].va, maps[i].size);
+            unmapSlotLocked(i, h);
         }
+    }
+    mapInFlight--;
+    if (b->mapping > 0) b->mapping--;
+    if (!b->md)
+        return;
     const int pi = b->host ? 3 : b->domain == 2 ? 2 : (b->bits & PHXN_PLACED_HI_POOL) ? 1 : 0;
     OSAddAtomic64(-static_cast<SInt64>(b->size), &gBoBytes[pi]);
     if (b->host)
@@ -832,11 +942,11 @@ void IOAccelPhxNativeClient::finishFree(uint32_t h) {
         hiUsed -= b->size;
     else
         visUsed -= b->size;
-    boRelease(*b);
+    boRelease(*b, bag, retiredSeq);
 }
 
-void IOAccelPhxNativeClient::reap() {
-    if (!deferred || !owner)
+void IOAccelPhxNativeClient::reap(uint32_t budget, ReleaseBag *bag) {
+    if (!deferred || !owner || !budget || closing || leaked)
         return;
     uint64_t r = owner->gpuRetired();
     if (lastVcnSeq) {
@@ -846,20 +956,28 @@ void IOAccelPhxNativeClient::reap() {
     }
     if (r == reapedAt)
         return;
-    reapedAt = r;
-    for (int i = 0; i < kMaxMaps && deferred; i++)
-        if (maps[i].used && maps[i].unmapSeq && maps[i].unmapSeq <= r) {
+    uint32_t done = 0;
+    for (int i = 0; i < kMaxMaps && deferred && done < budget && !closing && !leaked; i++)
+        if (maps[i].used && !maps[i].mapping && maps[i].unmapSeq && maps[i].unmapSeq <= r) {
+            const uint32_t h = maps[i].handle;
             maps[i].unmapSeq = 0;
-            maps[i].used = false;
             deferred--;
-            if (vmid)
-                owner->vmUnmap(vmid, maps[i].va, maps[i].size);
+            done++;
+            unmapSlotLocked(i, h);
         }
-    for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred; h++)
-        if (bos[h].md && bos[h].freeSeq && bos[h].freeSeq <= r) {
+    for (uint32_t h = 1; h < PHXN_MAX_BOS && deferred && done < budget && !closing && !leaked; h++)
+        if (bos[h].md && !bos[h].mapping && bos[h].freeSeq && bos[h].freeSeq <= r) {
+            // b181: preserve the BO's already-retired freeSeq across unlocked vmUnmap so boRelease()
+            // checks this BO's own seqno instead of falling back to newer in-flight lastSeq.
+            const uint64_t seq = bos[h].freeSeq;
+            bos[h].freeSeq = 0;
             deferred--;
-            finishFree(h);
+            done++;
+            finishFree(h, bag, seq);
         }
+    // Only mark seq r as fully reaped when we completed both scans without hitting budget.
+    if (done < budget && !closing && !leaked)
+        reapedAt = r;
 }
 
 bool IOAccelPhxNativeClient::waitRetired(uint64_t s, const char *why) {
@@ -877,37 +995,56 @@ bool IOAccelPhxNativeClient::waitRetired(uint64_t s, const char *why) {
 
 // A new map over a VA the client already released (an unmap or a BO free still waiting for the GPU): the old PTEs may
 // still be read by work in flight, so that one release is finished now, waiting for its seqno as the old code did.
-bool IOAccelPhxNativeClient::settleOverlaps(uint64_t va, uint64_t size) {
-    for (int i = 0; i < kMaxMaps; i++) {
-        Map &m = maps[i];
-        if (!m.used || !(va < m.va + m.size && m.va < va + size))
-            continue;
-        const uint64_t s = m.unmapSeq ? m.unmapSeq : bos[m.handle].freeSeq;
-        if (!s)
-            continue;   // a live map: the caller refuses the overlap
-        OSIncrementAtomic(&gDeferOverlapWaits);
-        if (!waitRetired(s, "remap"))
-            return false;
-        if (m.unmapSeq) {
-            m.unmapSeq = 0;
-            m.used = false;
-            deferred--;
-            if (vmid)
-                owner->vmUnmap(vmid, m.va, m.size);
-        } else {
-            deferred--;
-            finishFree(m.handle);
+bool IOAccelPhxNativeClient::settleOverlaps(uint64_t va, uint64_t size, ReleaseBag *bag) {
+    for (int retries = 0; retries < 5000; retries++) {
+        bool restart = false;
+        for (int i = 0; i < kMaxMaps; i++) {
+            Map &m = maps[i];
+            if (!m.used || !(va < m.va + m.size && m.va < va + size))
+                continue;
+            if (m.mapping || (m.handle && m.handle < PHXN_MAX_BOS && bos[m.handle].mapping > 0)) {
+                IOLockUnlock(lock);
+                IODelay(50);
+                IOLockLock(lock);
+                if (closing || leaked) return false;
+                restart = true;
+                break;
+            }
+            const uint64_t s = m.unmapSeq ? m.unmapSeq : bos[m.handle].freeSeq;
+            if (!s)
+                continue;   // a live map: the caller refuses the overlap
+            OSIncrementAtomic(&gDeferOverlapWaits);
+            if (!waitRetired(s, "remap"))
+                return false;
+            if (m.unmapSeq) {
+                const uint32_t h = m.handle;
+                m.unmapSeq = 0;
+                deferred--;
+                unmapSlotLocked(i, h);
+            } else {
+                const uint32_t h = m.handle;
+                const uint64_t seq = bos[h].freeSeq;
+                bos[h].freeSeq = 0;
+                deferred--;
+                finishFree(h, bag, seq);
+            }
+            if (closing || leaked) return false;
+            restart = true;
+            break;
         }
+        if (!restart)
+            return true;
     }
-    return true;
+    return false;
 }
 
-void IOAccelPhxNativeClient::boRelease(Bo &b) {
+void IOAccelPhxNativeClient::boRelease(Bo &b, ReleaseBag *bag, uint64_t retiredSeq) {
     // b156: the range goes back to the pool only once the GPU retired everything that could touch it (the BO's free
     // seqno, or the client's last submission); finishFree and freeAll unmapped it first. Otherwise (free() without the
     // close's wait) it is never handed out again in this boot.
     if (b.vram && owner) {
-        if (!clientWorkRetired(b.freeSeq ? b.freeSeq : lastSeq)) {
+        const uint64_t checkSeq = (retiredSeq != ~0ull) ? retiredSeq : (b.freeSeq ? b.freeSeq : lastSeq);
+        if (!clientWorkRetired(checkSeq)) {
             OSIncrementAtomic64(&gVramLeaked);
             if (b.wsPrivate) gWsPrivate.quarantine(b.size);
         } else if (b.visVram)
@@ -920,10 +1057,16 @@ void IOAccelPhxNativeClient::boRelease(Bo &b) {
             }
         }
     }
-    if (b.host)
-        b.md->complete();
-    b.md->release();
+    IOMemoryDescriptor *md = b.md;
+    const bool isHost = b.host;
     b = Bo{};
+    if (bag) {
+        bag->push(md, isHost);
+    } else if (md) {
+        if (isHost)
+            md->complete();
+        md->release();
+    }
 }
 
 // PHXN_SEL_BOIMPORTHOST (ABI 1.9, VK_EXT_external_memory_host): a BO over the caller's own pages, wired for as long as
@@ -931,26 +1074,62 @@ void IOAccelPhxNativeClient::boRelease(Bo &b) {
 // RADV made (no-copy buffers, IOSurface textures over their surfaces' pages) failed and fell back to copies
 // (2026-10-20). in: [0] host VA [1] size (both page-aligned) [2] flags 0 [3] GPU VA 0; out: [0] handle [1] size
 // [2] GPU VA 0 [3] placement bits.
-IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
+IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a, ReleaseBag *bag) {
     if (!shape(a, 4, 4, 0, 0))
         return kIOReturnBadArgument;
     const uint64_t va = a->scalarInput[0], size = a->scalarInput[1];
     if (!va || !size || (va & 4095) || (size & 4095) || a->scalarInput[2] || a->scalarInput[3] || !task)
         return kIOReturnBadArgument;
-    if (size > kHostMaxBo || hostUsed + size > kHostCap)
+    if (size > kHostMaxBo)
         return kIOReturnNoMemory;
+    if (hostUsed + size > kHostCap) {
+        if (deferred) reap(~0u, bag);
+        if (hostUsed + size > kHostCap)
+            return kIOReturnNoMemory;
+    }
     uint32_t h = 1;
     while (h < PHXN_MAX_BOS && bos[h].md)
         h++;
+    if (h >= PHXN_MAX_BOS && deferred) {
+        reap(~0u, bag);
+        h = 1;
+        while (h < PHXN_MAX_BOS && bos[h].md)
+            h++;
+    }
     if (h >= PHXN_MAX_BOS)
         return kIOReturnNoResources;
+    // Drop per-client lock across IOMemoryDescriptor wiring (prepare() on 64 MiB wallpaper IOSurfaces can take 70 ms).
+    IOLockUnlock(lock);
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionInOut, task);
-    if (!md)
-        return kIOReturnNoMemory;
-    const IOReturn r = md->prepare();
-    if (r != kIOReturnSuccess) {
-        md->release();
-        return r;
+    const IOReturn pr = md ? md->prepare() : kIOReturnNoMemory;
+    IOLockLock(lock);
+    if (closing || leaked) {
+        if (md) bag->push(md, pr == kIOReturnSuccess);
+        return kIOReturnNotOpen;
+    }
+    if (!md || pr != kIOReturnSuccess) {
+        if (md) bag->push(md, false);
+        return pr;
+    }
+    if (hostUsed + size > kHostCap) {
+        if (deferred) reap(~0u, bag);
+        if (hostUsed + size > kHostCap) {
+            bag->push(md, true);
+            return kIOReturnNoMemory;
+        }
+    }
+    h = 1;
+    while (h < PHXN_MAX_BOS && bos[h].md)
+        h++;
+    if (h >= PHXN_MAX_BOS && deferred) {
+        reap(~0u, bag);
+        h = 1;
+        while (h < PHXN_MAX_BOS && bos[h].md)
+            h++;
+    }
+    if (h >= PHXN_MAX_BOS) {
+        bag->push(md, true);
+        return kIOReturnNoResources;
     }
     hostUsed += size;
     OSAddAtomic64(static_cast<SInt64>(size), &gBoBytes[3]);
@@ -962,7 +1141,7 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     return kIOReturnSuccess;
 }
 
-IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
+IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a, ReleaseBag *bag) {
     if (!shape(a, 0, 0, sizeof(phxn_gem_va), 0))
         return kIOReturnBadArgument;
     const phxn_gem_va *v = static_cast<const phxn_gem_va *>(a->structureInput);
@@ -991,7 +1170,7 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         return kIOReturnBadArgument;
 
     if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
-        if (deferred && !settleOverlaps(va, v->map_size))
+        if ((deferred || mapInFlight) && !settleOverlaps(va, v->map_size, bag))
             return kIOReturnTimeout;
         int freei = -1;
         for (int i = 0; i < kMaxMaps; i++) {
@@ -1004,15 +1183,78 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
                 mapComplain("refused (overlaps a live map)", v->va_address, v->map_size, v->operation, v->flags, kIOReturnBadArgument);
                 return kIOReturnBadArgument; }
         }
+        if (freei < 0 && deferred) {
+            reap(~0u, bag);
+            for (int i = 0; i < kMaxMaps; i++) {
+                if (!maps[i].used) { freei = i; break; }
+            }
+        }
         if (freei < 0) {
             mapComplain("refused (map table full)", v->va_address, v->map_size, v->operation, v->flags, kIOReturnNoMemory);
             return kIOReturnNoMemory; }
-        maps[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags};
+        maps[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags, 0, false};
         if (owner->gpuReady()) {
-            const IOReturn r = !ensureVmid() ? kIOReturnNoResources
-                             : b->vram ? owner->vmMapVram(vmid, va, b->vram + v->offset_in_bo, v->map_size)   // b156
-                             : b->scanSlot ? owner->vmMapVram(vmid, va, b->scanVram + v->offset_in_bo, v->map_size)
-                             : owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size);
+            if (!ensureVmid()) {
+                maps[freei].used = false;
+                mapComplain("FAILED", v->va_address, v->map_size, v->operation, v->flags, kIOReturnNoResources);
+                return kIOReturnNoResources;
+            }
+            const uint32_t curVmid = vmid;
+            const bool isVram = b->vram != 0;
+            const bool isScan = b->scanSlot != 0;
+            const uint64_t vramOff = isVram ? (b->vram + v->offset_in_bo) : (b->scanVram + v->offset_in_bo);
+            IOMemoryDescriptor *mdRef = (!isVram && !isScan) ? b->md : nullptr;
+            if (mdRef) mdRef->retain();
+            // Pin BO and map slot while dropping per-client lock across vmMap/vmMapVram so sibling
+            // WindowServer threads (SUBMIT / SCAN_PRESENT / WAITSEQ) never stall behind 10 ms page-table maps.
+            maps[freei].mapping = true;
+            bos[v->handle].mapping++;
+            mapInFlight++;
+            auto mapOne = [&]() -> IOReturn {
+                if (isScan)
+                    return owner->vmMapVram(curVmid, va, vramOff, v->map_size);
+                IOLockUnlock(lock);
+                const IOReturn mr = isVram
+                    ? owner->vmMapVram(curVmid, va, vramOff, v->map_size)
+                    : owner->vmMap(curVmid, va, mdRef, v->offset_in_bo, v->map_size);
+                IOLockLock(lock);
+                return mr;
+            };
+            IOReturn r = mapOne();
+            if (r == kIOReturnNoMemory && !closing && !leaked) {
+                // Pressure recovery: drain retired deferred unmaps/frees (hot paths use budgeted reap), then
+                // if still at the page-table cap, wait briefly for in-flight GPU work to retire so deferred
+                // unmaps and parked tables become reusable (bounded <= 100 ms total).
+                if (deferred) {
+                    reap(~0u, bag);
+                    r = mapOne();
+                }
+                for (int pass = 0; pass < 2 && r == kIOReturnNoMemory && !closing && !leaked; pass++) {
+                    const uint64_t em = owner->gpuEmitted();
+                    const uint64_t waitSeq = lastSeq > em ? lastSeq : em;
+                    for (int w = 0; w < 500 && !clientWorkRetired(waitSeq); w++) {
+                        owner->recoverPoll();   // client lock held, never gpuLock (same order as waitRetired)
+                        IODelay(100);
+                    }
+                    const bool hadDef = deferred != 0;
+                    if (hadDef)
+                        reap(~0u, bag);
+                    r = mapOne();
+                    if (!hadDef)
+                        break;
+                }
+            }
+            if (closing || leaked) {
+                maps[freei].used = false;
+                if (r == kIOReturnSuccess)
+                    owner->vmUnmap(curVmid, va, v->map_size);
+            }
+            if (mdRef) mdRef->release();   // bos[v->handle].md still holds a ref while mapping > 0
+            mapInFlight--;
+            bos[v->handle].mapping--;
+            maps[freei].mapping = false;
+            if (closing || leaked)
+                return kIOReturnNotOpen;
             if (r != kIOReturnSuccess) {
                 maps[freei].used = false;
                 mapComplain("FAILED", v->va_address, v->map_size, v->operation, v->flags, r);
@@ -1021,20 +1263,30 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         }
         return kIOReturnSuccess;
     }
-    for (int i = 0; i < kMaxMaps; i++) {
-        if (maps[i].used && !maps[i].unmapSeq && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
-            if (vmid && !clientWorkRetired(lastSeq)) {   // b52: cleared by reap() once the GPU is past it
-                maps[i].unmapSeq = lastSeq;
-                deferred++;
-                OSIncrementAtomic(&gDeferUnmaps);
-                if ((SInt32)deferred > gDeferPendingMax) gDeferPendingMax = (SInt32)deferred;
+    for (int retry = 0; retry < 5000; retry++) {
+        bool waited = false;
+        for (int i = 0; i < kMaxMaps; i++) {
+            if (maps[i].used && !maps[i].unmapSeq && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
+                if (maps[i].mapping) {
+                    IOLockUnlock(lock);
+                    IODelay(100);
+                    IOLockLock(lock);
+                    if (closing || leaked) return kIOReturnNotOpen;
+                    waited = true;
+                    break;
+                }
+                if (vmid && !clientWorkRetired(lastSeq)) {   // b52: cleared by reap() once the GPU is past it
+                    maps[i].unmapSeq = lastSeq;
+                    deferred++;
+                    OSIncrementAtomic(&gDeferUnmaps);
+                    if ((SInt32)deferred > gDeferPendingMax) gDeferPendingMax = (SInt32)deferred;
+                    return kIOReturnSuccess;
+                }
+                unmapSlotLocked(i, v->handle);
                 return kIOReturnSuccess;
             }
-            maps[i].used = false;
-            if (vmid)
-                owner->vmUnmap(vmid, va, v->map_size);
-            return kIOReturnSuccess;
         }
+        if (!waited) break;
     }
     return kIOReturnBadArgument;
 }
@@ -1075,7 +1327,7 @@ bool IOAccelPhxNativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes) {
         bool ok = false;
         for (int i = 0; i < kMaxMaps; i++) {
             const Map &mp = maps[i];
-            if (mp.used && !mp.unmapSeq && !bos[mp.handle].freeSeq && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur < mp.va + mp.size) {
+            if (mp.used && !mp.mapping && !mp.unmapSeq && !bos[mp.handle].freeSeq && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur < mp.va + mp.size) {
                 cur = mp.va + mp.size < end ? mp.va + mp.size : end;
                 ok = true;
                 break;

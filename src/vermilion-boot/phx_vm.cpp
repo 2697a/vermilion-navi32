@@ -35,7 +35,7 @@ struct PhxVmEnv {
     uint64_t poolPhys;
     uint8_t *poolCpu;
     uint64_t tablePhys(phxvm::Ctx &c, uint32_t i) { return p->ptTablePhys(c, i); }
-    void flush(const volatile void *a) const { flushLine(a); }
+    void flush(const volatile void *a) const { if (gVmPtClflush || !poolCpu) flushLine(a); }
     void event(phxvm::Ev ev) const {
         OSIncrementAtomic(&gPtEv[ev]);
         if (ev == phxvm::EvCap) OSIncrementAtomic(&gVmCtxCap);          // debug.phxvm "ctx cap", as before b77
@@ -148,6 +148,7 @@ uint32_t PhxBringup::vmidAlloc() {
         c.used = 1;
         c.busy = true;
         c.hw = 0;
+        vmTlbDirty[i] = false;
         lost[i] = 0;   // b127: a context handed out again starts innocent
         PhxVmEnv e = vmEnv();
         phxvm::reset(e, c);   // b77: root only, nothing parked
@@ -165,6 +166,10 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     const uint64_t now = ++hwTick;
     if (c.hw) {
         hwv[c.hw - kFirstUserVmid].lastUse = now;
+        if (vmTlbDirty[handle - 1]) {
+            vmFlushTlb(c.hw);
+            vmTlbDirty[handle - 1] = false;
+        }
         return c.hw;
     }
     int pick = -1;
@@ -222,6 +227,7 @@ uint32_t PhxBringup::vmBind(uint32_t handle) {
     wreg(kMmCtx0EndLo + 2 * vmid + 1, 0xf);
     wreg(kMmCtx0Cntl + vmid, 0x01fffe07);
     vmFlushTlb(vmid);
+    vmTlbDirty[handle - 1] = false;
     return vmid;
 }
 
@@ -374,7 +380,7 @@ IOReturn PhxBringup::claimAccel() {
         return kIOReturnNotReady;
     }
     // b127: boot-arg phxfaultdef=1 = debug.phxfaultdef on from the claim, before PhxAccel (and WindowServer) can
-    // submit; a failure is logged (debug.phxfaultdef_stat keeps the error) and the claim goes on
+    // submit; otherwise phxboot.sh arms faultdef/recover, IH/MSI IRQ wait and VRAM mode=2 in the proven post-present order.
     if (gFdBoot == 1 && !gFdOn) {
         const int fe = faultDefCtl(1);
         IOLog("PhxBringup: boot-arg phxfaultdef=1: debug.phxfaultdef=1 at the claim -> %d\n", fe);
@@ -385,50 +391,124 @@ IOReturn PhxBringup::claimAccel() {
     return kIOReturnSuccess;
 }
 
+static constexpr uint32_t kVmBatchPages = 128;      // 512 KiB per gpuLock slice (1 KiB stack)
+static constexpr uint64_t kVmUnmapSlice = 2ull << 20;   // 2 MiB per gpuLock slice on large unmaps
+
 IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md, uint64_t off, uint64_t size) {
     if (!vmCtx(handle))
         return kIOReturnNotReady;
     VmCtx &c = vm[handle - 1];
-    IOReturn r = kIOReturnSuccess;
-    IOLockLock(gpuLock);
-    // b53: the leaf table is walked once per 2 MiB and its entries written in a row; the walk reads each level's entry
-    // from the tables in VRAM over BAR0, uncached, and doing it for every 4 KiB page cost ~1-2.5 ms per GEM_VA (the Wallpaper-pane lag).
-    // b77: the walk and the b48 undo are phxvm::map (PhxVmTables.h)
-    PhxVmEnv e = vmEnv();
     const uint64_t flags = kPteSysFlags | (static_cast<uint64_t>(gPteMtype & 7) << 48);
-    bool noPage = false;
-    const uint64_t done = phxvm::map(e, c, va, size, [&](uint64_t p) -> uint64_t {
-        IOByteCount segLen = 0;
-        const addr64_t pa = md->getPhysicalSegment(off + p, &segLen, kIOMemoryMapperNone);
-        return pa ? (pa & kPtAddrMask) | flags : 0;
-    }, &noPage);
-    if (done < size) {
-        r = noPage ? kIOReturnVMError : kIOReturnNoMemory;
-        OSIncrementAtomic(&gVmMapFails);
-        snprintf(gVmLastFail, sizeof gVmLastFail, "ctx %u pid %d %s: map va 0x%llx+0x%llx failed at +0x%llx (%s; ctx tables %u/%u, pool chunks %u/%u)",
-                 handle, ctxPid[handle - 1], ctxName[handle - 1], va, size, done,
-                 noPage ? "no physical page" : c.used >= c.pages ? "context table cap" : "page-table pool exhausted",
-                 c.used, c.pages, ptPoolNext, static_cast<uint32_t>(PHX_VRAM_PT_SIZE / kPtChunkBytes));
+    uint64_t ptes[kVmBatchPages];
+    uint64_t mapped = 0;
+
+    while (mapped < size) {
+        const uint64_t remPages = (size - mapped) >> 12;
+        const uint32_t batchPages = remPages > kVmBatchPages ? kVmBatchPages : static_cast<uint32_t>(remPages);
+        // Resolve physical segments OUTSIDE gpuLock, advancing across contiguous segLen instead of 1 call per 4 KiB.
+        bool noPage = false;
+        uint32_t filled = 0;
+        while (filled < batchPages) {
+            IOByteCount segLen = 0;
+            const addr64_t pa = md->getPhysicalSegment(
+                off + mapped + (static_cast<uint64_t>(filled) << 12), &segLen, kIOMemoryMapperNone);
+            if (!pa || segLen < 4096) {
+                noPage = true;
+                break;
+            }
+            uint64_t segPages = segLen >> 12;
+            const uint32_t want = batchPages - filled;
+            if (segPages > want)
+                segPages = want;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(segPages); i++)
+                ptes[filled + i] = ((pa + (static_cast<uint64_t>(i) << 12)) & kPtAddrMask) | flags;
+            filled += static_cast<uint32_t>(segPages);
+        }
+        if (noPage) {
+            IOLockLock(gpuLock);
+            PhxVmEnv e = vmEnv();
+            if (mapped) {
+                phxvm::undo(e, c, va, mapped);
+                if (c.hw) {
+                    vmFlushTlb(c.hw);
+                    vmTlbDirty[handle - 1] = false;
+                }
+            }
+            OSIncrementAtomic(&gVmMapFails);
+            snprintf(gVmLastFail, sizeof gVmLastFail,
+                     "ctx %u pid %d %s: map va 0x%llx+0x%llx failed at +0x%llx (no physical page; ctx tables %u/%u, pool chunks %u/%u)",
+                     handle, ctxPid[handle - 1], ctxName[handle - 1], va, size,
+                     mapped + (static_cast<uint64_t>(filled) << 12),
+                     c.used, c.pages, ptPoolNext, static_cast<uint32_t>(PHX_VRAM_PT_SIZE / kPtChunkBytes));
+            IOLockUnlock(gpuLock);
+            return kIOReturnVMError;
+        }
+        const uint64_t chunkBytes = static_cast<uint64_t>(batchPages) << 12;
+        const bool isLast = mapped + chunkBytes >= size;
+        IOLockLock(gpuLock);
+        // b53: the leaf table is walked once per 2 MiB and its entries written in a row.
+        // b77: the walk and the b48 undo are phxvm::map (PhxVmTables.h); batched per 512 KiB so gpuLock yields often.
+        PhxVmEnv e = vmEnv();
+        bool mapNoPage = false;
+        const uint64_t done = phxvm::map(e, c, va + mapped, chunkBytes,
+                                         [&](uint64_t q) -> uint64_t { return ptes[q >> 12]; }, &mapNoPage);
+        if (done < chunkBytes) {
+            if (mapped)
+                phxvm::undo(e, c, va, mapped);
+            OSIncrementAtomic(&gVmMapFails);
+            snprintf(gVmLastFail, sizeof gVmLastFail,
+                     "ctx %u pid %d %s: map va 0x%llx+0x%llx failed at +0x%llx (%s; ctx tables %u/%u, pool chunks %u/%u)",
+                     handle, ctxPid[handle - 1], ctxName[handle - 1], va, size, mapped + done,
+                     mapNoPage ? "no physical page" : c.used >= c.pages ? "context table cap" : "page-table pool exhausted",
+                     c.used, c.pages, ptPoolNext, static_cast<uint32_t>(PHX_VRAM_PT_SIZE / kPtChunkBytes));
+            if (c.hw) {
+                vmFlushTlb(c.hw);
+                vmTlbDirty[handle - 1] = false;
+            }
+            IOLockUnlock(gpuLock);
+            return mapNoPage ? kIOReturnVMError : kIOReturnNoMemory;
+        }
+        mapped += chunkBytes;
+        if (isLast && c.hw) {   // an unbound context is flushed when it is next bound
+            if (gVmLazyFlush)
+                vmTlbDirty[handle - 1] = true;
+            else {
+                vmFlushTlb(c.hw);
+                vmTlbDirty[handle - 1] = false;
+            }
+        }
+        IOLockUnlock(gpuLock);
     }
-    if (c.hw)   // an unbound context is flushed when it is next bound
-        vmFlushTlb(c.hw);
-    IOLockUnlock(gpuLock);
-    return r;
+    return kIOReturnSuccess;
 }
 
 IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
     if (!vmCtx(handle))
         return kIOReturnNotReady;
     VmCtx &c = vm[handle - 1];
-    IOLockLock(gpuLock);
-    PhxVmEnv e = vmEnv();
-    // b53: one walk per 2 MiB, as in vmMap. b77: with debug.phxpt_reclaim, emptied leaves are detached and parked; they
-    // are reused only if this invalidation is acknowledged. Without a hardware VMID nothing is cached for the context:
-    // the VMID was invalidated when it was taken away (vmBind), and again when one is next bound.
-    const phxvm::Park mk = phxvm::unmap(e, c, va, size);
-    if (c.hw && !vmFlushTlb(c.hw))
-        phxvm::cancel(e, c, mk);
-    IOLockUnlock(gpuLock);
+    for (uint64_t done = 0; done < size;) {
+        const uint64_t chunk = size - done > kVmUnmapSlice ? kVmUnmapSlice : (size - done);
+        const bool isLast = done + chunk >= size;
+        IOLockLock(gpuLock);
+        PhxVmEnv e = vmEnv();
+        // b53: one walk per 2 MiB, as in vmMap. b77: with debug.phxpt_reclaim, emptied leaves are detached and parked;
+        // they are reused only if this invalidation is acknowledged. Slice per 2 MiB so large unmaps yield gpuLock.
+        // b179: coalesce TLB invalidation to the final slice (or any slice that actually parked a leaf); intermediate
+        // slices set vmTlbDirty so any concurrent submit between slices still flushes before using the VMID.
+        const phxvm::Park mk = phxvm::unmap(e, c, va + done, chunk);
+        if (c.hw) {
+            if (isLast || mk.n || !gVmLazyFlush) {
+                if (!vmFlushTlb(c.hw))
+                    phxvm::cancel(e, c, mk);
+                else
+                    vmTlbDirty[handle - 1] = false;
+            } else {
+                vmTlbDirty[handle - 1] = true;
+            }
+        }
+        IOLockUnlock(gpuLock);
+        done += chunk;
+    }
     return kIOReturnSuccess;
 }
 

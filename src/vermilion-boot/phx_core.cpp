@@ -46,8 +46,6 @@ bool PhxBringup::start(IOService *provider) {
         pci->setProperty("phx-bar2-len", static_cast<uint64_t>(doorbellMap->getLength()), 64);
     else
         IOLog("PhxBringup: BAR2 (doorbell) could not be mapped\n");
-    if (debug)
-        doorbellProbe();
     smuLock = IOLockAlloc();
     gpuLock = IOLockAlloc();
     vramLock = IOLockAlloc();   // b156
@@ -57,8 +55,11 @@ bool PhxBringup::start(IOService *provider) {
     // started and was refused "not ready", so the login screen stayed at the firmware's 60 Hz.
     scanLock = IOLockAlloc();
     if (!gWaitSleepLock) gWaitSleepLock = IOLockAlloc();
-    uint32_t dbg = 0;
-    debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
+    // b176: root bring-up selectors enabled by default; opt out via -phxnodebug or phxdebug=0
+    uint32_t dbg = 1;
+    char ndbg[8];
+    debug = !PE_parse_boot_argn("-phxnodebug", ndbg, sizeof(ndbg)) &&
+            (!PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) || dbg != 0);
     if (!gRecLock) gRecLock = IOLockAlloc();
     uint32_t ba = 0;
     gFdBoot = PE_parse_boot_argn("phxfaultdef", &ba, sizeof(ba)) && ba == 1;
@@ -74,7 +75,16 @@ bool PhxBringup::start(IOService *provider) {
         if (remap && remap != 0xFFFFFFFFu && (remap & 3) == 0 && remap + 4 <= mmio->getLength())
             hdpFlushDword = remap >> 2;
         setProperty("phx-hdp-flush-dword", hdpFlushDword, 32);
+        // b177: read-only PSP C2PMSG_81 (0x16091) distinguishes cold power-on (0) from warm reboot (non-zero).
+        if (0x16091u * 4u + 4u <= mmio->getLength()) {
+            uint32_t sos = rreg(0x16091u);
+            gPhxColdReset = (sos == 0u);
+            setProperty("phx-psp-c2p81-boot", sos, 32);
+            setProperty("phx-cold-reset", gPhxColdReset);
+        }
     }
+    gPhxBar1g = (fbBarLen >= (1ULL << 30));
+    gPhxBringupUp = true;
     clearRing();   // navi31: also sets up fw_buf (needs fbMcBase and fbAperLen from above)
     setProperty("phx-fwbuf-mc", fwBufMc, 64);
     setProperty("phx-build", PHX_KEXT_BUILD, 32);
@@ -144,6 +154,8 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxpt_reclaim);
         sysctl_unregister_oid(&sysctl__debug_phxpt_keep);
         sysctl_unregister_oid(&sysctl__debug_phxpt_stat);
+        sysctl_unregister_oid(&sysctl__debug_phxvm_pt_clflush);
+        sysctl_unregister_oid(&sysctl__debug_phxvm_lazy_flush);
         sysctl_unregister_oid(&sysctl__debug_phxcalls);
         sysctl_unregister_oid(&sysctl__debug_phxpipe2); sysctl_unregister_oid(&sysctl__debug_phxpipe2_stat);   // b82
         sysctl_unregister_oid(&sysctl__debug_phxpipe2_plan); sysctl_unregister_oid(&sysctl__debug_phxdmub_ring);
@@ -200,6 +212,8 @@ void PhxBringup::stop(IOService *provider) {
     gq[0].ready = gq[1].ready = gq[2].ready = false;
     for (VmCtx &c : vm)
         c = VmCtx{};   // navi31: chunks are VRAM, nothing to release
+    for (bool &d : vmTlbDirty)
+        d = false;
     ptPoolNext = 0;
     if (ptShadowMem) {   // b77
         IOFree(ptShadowMem, phxvm::Shadow::bytes(ptShadow.n));

@@ -27,7 +27,7 @@
 
 namespace phxvm {
 
-constexpr uint32_t kChunkBytes = 64u << 10, kChunkPages = kChunkBytes / 4096, kChunks = 256, kTables = kChunks * kChunkPages;
+constexpr uint32_t kChunkBytes = 64u << 10, kChunkPages = kChunkBytes / 4096, kChunks = 512, kTables = kChunks * kChunkPages;
 constexpr uint64_t kAddrMask = 0x0000FFFFFFFFF000ull;
 constexpr uint32_t kNil = 0xFFFF;
 constexpr uint32_t kDetachPerCall = 64;
@@ -157,6 +157,9 @@ template <class E> uint32_t takeParked(E &e, Ctx &c) {
         return kNil;   // FIFO in seqno order: if the head is not retired, nothing behind it is
     c.parkHead = s.next[g];
     if (!--c.parked) c.parkHead = c.parkTail = 0;
+    s.next[g] = 0;
+    s.prev[g] = 0;
+    s.seq[g] = 0;
     if (mode >= 2) {   // the shadow says every PTE is zero; check it over BAR0 (slow, for testing)
         volatile uint64_t *t = reinterpret_cast<volatile uint64_t *>(e.poolCpu + static_cast<uint64_t>(g) * 4096);
         bool dirty = false;
@@ -186,7 +189,7 @@ template <class E> uint64_t *pte(E &e, Ctx &c, uint64_t va, bool alloc, uint32_t
         if (!(*ent & 1)) {
             if (!alloc)
                 return nullptr;
-            uint32_t g = shift == 21 ? takeParked(e, c) : kNil;
+            uint32_t g = takeParked(e, c);
             if (g != kNil) {
                 *ent = (e.poolPhys + static_cast<uint64_t>(g) * 4096) | 1;
                 e.flush(ent);
@@ -202,13 +205,14 @@ template <class E> uint64_t *pte(E &e, Ctx &c, uint64_t va, bool alloc, uint32_t
                 }
                 c.used++;
                 *ent = child | 1;   // navi31: local PDE (VALID); the tables are in VRAM
+                e.flush(ent);
                 g = gid(e, child);
                 if (shift == 21) e.event(EvFresh);
             }
             // a new leaf has no valid PTE yet: kLeaf (not on the empty list); the map writes one right away
             if (g != kNil) {
                 e.sh->kind[g] = shift == 21 ? kLeaf : kDir;
-                if (shift == 21) e.sh->region[g] = static_cast<uint32_t>(va >> 21);
+                e.sh->region[g] = shift == 21 ? static_cast<uint32_t>(va >> 21) : 0;
             }
         }
         tbl = *ent & kAddrMask;
@@ -220,34 +224,48 @@ template <class E> uint64_t *pte(E &e, Ctx &c, uint64_t va, bool alloc, uint32_t
 
 // Clears what a failed map wrote (one walk per page, as b48). Emptied leaves stay attached (empty list).
 template <class E> void undo(E &e, Ctx &c, uint64_t va, uint64_t upto) {
+    uintptr_t dirtyLine = 0;
     for (uint64_t q = 0; q < upto; q += 4096) {
         uint32_t g = kNil;
         if (uint64_t *u = pte(e, c, va + q, false, &g)) {
             *u = 0;
-            e.flush(u);
+            const uintptr_t line = reinterpret_cast<uintptr_t>(u) & ~uintptr_t{63};
+            if (dirtyLine && dirtyLine != line)
+                e.flush(reinterpret_cast<uint64_t *>(dirtyLine));
+            dirtyLine = line;
             markInvalid(e, c, g, static_cast<uint32_t>((va + q) >> 12) & 511);
         }
     }
+    if (dirtyLine)
+        e.flush(reinterpret_cast<uint64_t *>(dirtyLine));
 }
 
 // Maps [va, va + size): value(p) is the PTE for byte p of the range, 0 = no physical page (the map fails).
 // Returns size on success, else the offset where it failed (*noPage tells why) after undoing [va, va + offset).
-// b53: the leaf is walked once per 2 MiB and its entries written in a row.
+// b53: the leaf is walked once per 2 MiB and its entries written in a row; flushes are coalesced per 64-byte cache line.
 template <class E, class V> uint64_t map(E &e, Ctx &c, uint64_t va, uint64_t size, V value, bool *noPage) {
     uint64_t *leaf = nullptr;
     uint32_t g = kNil;
+    uintptr_t dirtyLine = 0;
     for (uint64_t p = 0; p < size; p += 4096) {
         const uint64_t v = value(p);
         uint64_t *pt = !v ? nullptr : (leaf && ((va + p) & 0x1FFFFFull)) ? ++leaf : (leaf = pte(e, c, va + p, true, &g));
         if (!pt) {
+            if (dirtyLine)
+                e.flush(reinterpret_cast<uint64_t *>(dirtyLine));
             *noPage = !v;
             undo(e, c, va, p);
             return p;
         }
         *pt = v;
-        e.flush(pt);
+        const uintptr_t line = reinterpret_cast<uintptr_t>(pt) & ~uintptr_t{63};
+        if (dirtyLine && dirtyLine != line)
+            e.flush(reinterpret_cast<uint64_t *>(dirtyLine));
+        dirtyLine = line;
         markValid(e, c, g, static_cast<uint32_t>((va + p) >> 12) & 511);
     }
+    if (dirtyLine)
+        e.flush(reinterpret_cast<uint64_t *>(dirtyLine));
     return size;
 }
 
@@ -286,14 +304,20 @@ template <class E> Park unmap(E &e, Ctx &c, uint64_t va, uint64_t size) {
     Park mk{c.parked, c.parked ? c.parkTail : kNil, 0};
     uint64_t *leaf = nullptr;
     uint32_t g = kNil;
+    uintptr_t dirtyLine = 0;
     for (uint64_t p = 0; p < size; p += 4096) {
         uint64_t *pt = (leaf && ((va + p) & 0x1FFFFFull)) ? ++leaf : (leaf = pte(e, c, va + p, false, &g));
         if (!pt)
             continue;
         *pt = 0;
-        e.flush(pt);
+        const uintptr_t line = reinterpret_cast<uintptr_t>(pt) & ~uintptr_t{63};
+        if (dirtyLine && dirtyLine != line)
+            e.flush(reinterpret_cast<uint64_t *>(dirtyLine));
+        dirtyLine = line;
         markInvalid(e, c, g, static_cast<uint32_t>((va + p) >> 12) & 511);
     }
+    if (dirtyLine)
+        e.flush(reinterpret_cast<uint64_t *>(dirtyLine));
     if (e.sh && e.mode() >= 1) {
         const uint32_t keep = e.keep();
         // at most kDetachPerCall per unmap (each is 3 uncached BAR0 reads): turning reclaim on with a long empty list

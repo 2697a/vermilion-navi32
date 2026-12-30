@@ -59,6 +59,12 @@ static void testSmuParse() {
     CHECK(st.temp_edge_c == 45 && st.temp_hot_c == 56 && st.temp_mem_c == 60);
     CHECK(st.pcie_rate == 4 && st.pcie_width == 16 && st.fan_pwm_pct == 30 && st.fan_rpm == 1278);
 
+    // Navi 32 AverageGfxclk (offset 56) overrides nominal w[0] when present
+    put16(w, 56, 2415);
+    phx_gpu_stats stAvg{};
+    CHECK(parseSmuMetrics(w, stAvg));
+    CHECK(stAvg.gfx_clk_mhz == 2415);
+
     // Bogus temperature rejected
     put16(w, 120, 200);
     phx_gpu_stats bad{};

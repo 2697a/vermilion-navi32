@@ -80,10 +80,12 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             if (waited < static_cast<uint64_t>(gWaitSpinUs) * 1000 || !gWaitSleepLock) {
                 IODelay(5);
             } else if (gWaitIrq && gIrqOn && gEopIrq && !gIrqStorm) {
-                // b63: sleep until the EOP interrupt; re-check after assert_wait closes the race with the filter
-                event_t ev = reinterpret_cast<event_t>(const_cast<SInt32 *>(&gFenceEvt));
+                // b63/b176: sleep until the EOP or VCN0 interrupt; re-check after assert_wait closes the race with the filter
+                const bool waitVcn = (qm & (1u << 2)) != 0 &&
+                                     ((qm & 0x3u) == 0 || owner->gpuRetiredMask(qm & 0x3u) >= target);
+                event_t ev = reinterpret_cast<event_t>(const_cast<SInt32 *>(waitVcn ? &gVcnFenceEvt : &gFenceEvt));
                 uint64_t d;
-                clock_interval_to_deadline(gWaitIrqDlUs > 0 ? static_cast<uint32_t>(gWaitIrqDlUs) : 2000u, kMicrosecondScale, &d);
+                clock_interval_to_deadline(gWaitIrqDlUs > 0 ? static_cast<uint32_t>(gWaitIrqDlUs) : 16000u, kMicrosecondScale, &d);
                 assert_wait_deadline(ev, THREAD_UNINT, d);
                 const bool self = owner->gpuRetiredMask(qm) >= target;
                 if (self) {
@@ -99,13 +101,17 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
                     if (owner->gpuRetiredMask(qm) >= target)
                         OSIncrementAtomic64(&gWiMissed);
                 } else {
-                    OSIncrementAtomic64(&gWiIrqWakes);
-                    uint64_t ns;
-                    absolutetime_to_nanoseconds(mach_absolute_time() - gIrqEopAbs, &ns);
-                    if (ns < 100000000ull) {
-                        OSAddAtomic64(static_cast<SInt64>(ns), &gWiLatNs);
-                        if (static_cast<SInt64>(ns) > gWiLatMax)
-                            gWiLatMax = static_cast<SInt64>(ns);
+                    OSIncrementAtomic64(waitVcn ? &gWiVcnWakes : &gWiIrqWakes);
+                    const uint64_t irqAbs = waitVcn ? gIrqVcnAbs : gIrqEopAbs;
+                    const uint64_t nowAbs = mach_absolute_time();
+                    if (nowAbs >= irqAbs) {
+                        uint64_t ns;
+                        absolutetime_to_nanoseconds(nowAbs - irqAbs, &ns);
+                        if (ns < 100000000ull) {
+                            OSAddAtomic64(static_cast<SInt64>(ns), &gWiLatNs);
+                            if (static_cast<SInt64>(ns) > gWiLatMax)
+                                gWiLatMax = static_cast<SInt64>(ns);
+                        }
                     }
                 }
             } else {
@@ -136,10 +142,11 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             }
             // drop CPU cache lines so the CPU sees what the GPU wrote; under the lock, as another thread of the same
             // client (WindowServer) freed a BO mid-flush and the walk dereferenced its NULL descriptor (panic 2026-10-20)
+            ReleaseBag bag{};
             const uint64_t r0 = phxNowNs();
             IOLockLock(lock);
             const uint64_t r1 = phxNowNs();
-            reap();
+            reap(1, &bag);
             flushBos();
             if (pendFenceSeq && pendFenceSeq <= retired) {
                 Bo *fb = findBo(pendFenceHandle);
@@ -150,6 +157,7 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             const uint64_t r2 = phxNowNs();
             IOLockUnlock(lock);
             phxCallNote(65, r1 - r0, r2 - r1);
+            bag.drain();
             phxCallNote(67, 0, phxNowNs() - r0);
         }
         if (!reached) {

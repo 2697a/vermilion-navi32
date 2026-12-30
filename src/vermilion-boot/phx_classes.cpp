@@ -45,6 +45,7 @@ public:
     IOReturn vmUnmap(uint32_t vmid, uint64_t va, uint64_t size);
     IOReturn gpuSubmit(uint32_t vmid, bool gfx, const uint64_t *ibVa, const uint32_t *ibDw, uint32_t n, uint64_t *seq);
     uint64_t gpuRetired() const { return gpuRetiredMask(~0u); }
+    uint64_t gpuEmitted() const { return gSeq; }
     uint64_t gpuRetiredMask(uint32_t qmask) const;   // b72: only the queues in qmask (bit i = gq[i])
     uint64_t vcnRetired() const { return gq[2].ready ? queueFence(gq[2]) : gSeq; }
     uint32_t submitQueueBit(bool gfx, bool vcn) const;
@@ -209,6 +210,7 @@ private:
     using VmCtx = phxvm::Ctx;             // navi31: chunk[] are CPU pointers into BAR0 (VRAM page-table pool)
     static constexpr uint32_t kMaxCtx = 96;
     VmCtx vm[kMaxCtx]{};
+    bool vmTlbDirty[kMaxCtx]{};   // b179: pending map/unmap PTE writes awaiting TLB flush on next vmBind (under gpuLock)
     // who owns each context, for the fault/stall diagnostics (set by the client in its own process context)
     int ctxPid[kMaxCtx]{};
     char ctxName[kMaxCtx][20]{};
@@ -531,9 +533,56 @@ static bool takeSquatArming()
     return armed && !stuck;
 }
 
+static bool isUsbGateBootArg()
+{
+    char gate[16] = {};
+    return PE_parse_boot_argn("phxgate", gate, sizeof(gate)) && strncmp(gate, "usb", 3) == 0;
+}
+
+static bool consumeNoSquatOptOut()
+{
+    IORegistryEntry *opts = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opts) return false;
+    OSObject *o = opts->copyProperty("phxfb-nosquat");
+    const bool optOut = o != nullptr;
+    OSSafeReleaseNULL(o);
+    if (optOut) {
+        opts->removeProperty("phxfb-nosquat");
+        if (OSString *why = OSString::withCString("phxnosquat")) {
+            opts->setProperty("IONVRAM-FORCESYNCNOW-PROPERTY", why);
+            why->release();
+        }
+    }
+    opts->release();
+    return optOut;
+}
+
 IOService *PhxFBSquatter::probe(IOService *provider, SInt32 *score)
 {
-    if (PE_parse_boot_argn("-phxbringupoff", nullptr, 0) || !takeSquatArming()) return nullptr;
+    // Hard safety opt-outs: never squat in Safe Mode (-x), Single-User (-s), explicit disable, or USB gate.
+    if (PE_parse_boot_argn("-phxbringupoff", nullptr, 0) ||
+        PE_parse_boot_argn("-phxnosquat", nullptr, 0) ||
+        PE_parse_boot_argn("-x", nullptr, 0) ||
+        PE_parse_boot_argn("-s", nullptr, 0) ||
+        isUsbGateBootArg() ||
+        consumeNoSquatOptOut())
+        return nullptr;
+
+    // b177 warm-reboot guard: on Navi 32 a warm reboot leaves PSP sOS live (C2PMSG_81 != 0),
+    // so bring-up cannot re-init the card. Yield to IONDRVFramebuffer so warm reboots always
+    // land on a visible desktop instead of a black screen.
+    if (gPhxBringupUp && !gPhxColdReset) {
+        IOLog("PhxFBSquatter: warm reboot (PSP sOS live), IONDRV keeps the display\n");
+        return nullptr;
+    }
+
+    // b177 cold-boot auto-squat on 1 GiB BAR0 disk boot: immune to motherboard UEFI NVRAM
+    // dropping phxfb-squat=1 across power cycles, while still consuming phxfb-squat if present.
+    const bool nvramSquat = takeSquatArming();
+    if (!nvramSquat && !(gPhxBringupUp && gPhxColdReset && gPhxBar1g))
+        return nullptr;
+    if (!nvramSquat)
+        IOLog("PhxFBSquatter: cold reset + 1 GiB BAR0 auto-squat (NVRAM phxfb-squat was absent)\n");
     if (score) *score = 30000;
     return this;
 }
@@ -570,6 +619,7 @@ private:
         uint64_t vram{0};         // b156: a VRAM-backed BO's pool offset (md is a 4 KiB anchor, kva NULL); 0 = system pages
         bool wsPrivate{false};    // b174: charge held until successful pool return
         bool visVram{false};      // b159: vram is inside BAR0: md covers its BAR pages (CPU maps), kva the kernel's BAR view
+        uint32_t mapping{0};      // b178: active unlocked doGemVa(MAP) calls referencing this BO
     };
     struct Map {
         bool used;
@@ -577,17 +627,44 @@ private:
         uint64_t va, size, off;
         uint32_t flags;
         uint64_t unmapSeq;        // unmapped by the client, PTEs cleared once the GPU retires this seqno (b52); 0 = live
+        bool mapping;             // b178: map currently populating PTEs outside client lock
+    };
+
+    struct ReleaseBag {
+        static constexpr uint32_t kCap = 32;
+        IOMemoryDescriptor *md[kCap];
+        bool host[kCap];
+        uint32_t n{0};
+        void push(IOMemoryDescriptor *m, bool isHost) {
+            if (!m) return;
+            if (n < kCap) {
+                md[n] = m;
+                host[n] = isHost;
+                n++;
+            } else {
+                if (isHost) m->complete();
+                m->release();
+            }
+        }
+        void drain() {
+            for (uint32_t i = 0; i < n; i++) {
+                if (host[i])
+                    md[i]->complete();
+                md[i]->release();
+            }
+            n = 0;
+        }
     };
 
     IOReturn doHello(IOExternalMethodArguments *a);
     IOReturn doQueryInfo(IOExternalMethodArguments *a);
     IOReturn doReadRegs(IOExternalMethodArguments *a);
-    IOReturn doBoCreate(IOExternalMethodArguments *a);
+    IOReturn doBoCreate(IOExternalMethodArguments *a, ReleaseBag *bag);
     IOReturn boRefused(int cause, uint64_t size, uint64_t domains, uint64_t flags, IOReturn r);
-    IOReturn doBoFree(IOExternalMethodArguments *a);
-    IOReturn doBoImportHost(IOExternalMethodArguments *a);
-    void boRelease(Bo &b);
-    IOReturn doGemVa(IOExternalMethodArguments *a);
+    IOReturn doBoFree(IOExternalMethodArguments *a, ReleaseBag *bag);
+    IOReturn doBoImportHost(IOExternalMethodArguments *a, ReleaseBag *bag);
+    void boRelease(Bo &b, ReleaseBag *bag = nullptr, uint64_t retiredSeq = ~0ull);
+    IOReturn doGemVa(IOExternalMethodArguments *a, ReleaseBag *bag);
     IOReturn doCtx(IOExternalMethodArguments *a);
     IOReturn doSubmit(IOExternalMethodArguments *a);
     IOReturn doWaitSeq(IOExternalMethodArguments *a);
@@ -613,11 +690,14 @@ private:
     Bo *findBo(uint32_t h);
     // b52 deferred release: a BO free or an unmap the GPU may still be using is recorded with the client's last seqno
     // and finished by reap() once that seqno retired, instead of sleeping on the GPU with the client lock held
-    void finishFree(uint32_t h);
-    void reap();
+    static constexpr uint32_t kReapBudget = 4;   // max deferred releases per hot-path call (avoid long lock holds)
+    void unmapSlotLocked(int i, uint32_t h);
+    void finishFree(uint32_t h, ReleaseBag *bag = nullptr, uint64_t retiredSeq = ~0ull);
+    void reap(uint32_t budget = ~0u, ReleaseBag *bag = nullptr);
     bool waitRetired(uint64_t s, const char *why);
-    bool settleOverlaps(uint64_t va, uint64_t size);
+    bool settleOverlaps(uint64_t va, uint64_t size, ReleaseBag *bag = nullptr);
     uint32_t deferred{0};
+    uint32_t mapInFlight{0};      // b178: active unlocked doGemVa(MAP) calls on this client
     uint64_t reapedAt{0};
     bool ibCovered(uint64_t vaCanon, uint64_t bytes);
     void freeAll();

@@ -9,7 +9,7 @@ static constexpr uint64_t kSmuCacheNs = 1000000000ull;          // poll SMU at m
 static constexpr uint32_t kSmuMsgTransferSmu2Dram = 0x12u;
 static constexpr uint32_t kSmuTableMetrics = 5u;
 
-static int gGpuBusyUs = static_cast<int>(phxbusy::kDefPeriodUs);
+static int gGpuBusyUs = 5000;   // b176: 200 Hz default (reduced from 500 Hz to lower kernel timer jitter)
 static int gSmuPoll = 1;
 
 static int phxGpuBusySysctl SYSCTL_HANDLER_ARGS {

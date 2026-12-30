@@ -82,7 +82,7 @@ SYSCTL_PROC(_debug, OID_AUTO, phxgva, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 // and turns on CP_INT_CNTL TIME_STAMP for the gfx and compute rings; reading debug.phxih_stat drains it and counts IVs
 // per (client, src). debug.phxeopirq=1 makes each submission's RELEASE_MEM ask for the EOP interrupt (INT_SEL 2) with the
 // fence's low dword in the packet. The ring is disabled at stop() and before a restart or power-off.
-static int gIhOn = 0, gEopIrq = 0, gIhVram = 0;
+static int gIhOn = 0, gEopIrq = 0, gIhVram = 1;
 static uint8_t *gIhRing;   // CPU view of the ring (system memory, or VRAM through the BAR with debug.phxih_vram)
 // b61: debug.phxih_vram=1 (read when debug.phxih goes 0 -> 1) puts the ring in VRAM at fw_buf + 12 MiB, MC_SPACE 4
 // (VMID 0 through MMHUB's system aperture, as the display reads VRAM): b60's system-memory ring (MC_SPACE 2) got no IV
@@ -90,7 +90,7 @@ static constexpr uint64_t kIhVramOff = 0x8C00000ull;
 static IOBufferMemoryDescriptor *gIhBuf, *gIhDummy;
 static uint64_t gIhPa;
 static uint32_t gIhRptr;
-static volatile SInt64 gIhIvs, gIhEop, gIhOther, gIhOverflow;
+static volatile SInt64 gIhIvs, gIhEop, gIhVcn, gIhOther, gIhOverflow;
 static uint32_t gIhLast[8], gIhKey[16], gIhCnt[16], gIhLastSeq;
 static IOSimpleLock *gIhSpin;   // rptr and counters: the MSI filter and debug.phxih_stat both drain
 static IONotifier *gIhPowerNotifier;
@@ -297,11 +297,11 @@ SYSCTL_PROC(_debug, OID_AUTO, phxrecover_stat, CTLTYPE_STRING | CTLFLAG_RD | CTL
 // b63 (WP1 step 3): debug.phxwait_irq=1 makes WAITSEQ, after its spin, sleep on gFenceEvt with a 2 ms deadline instead
 // of b54's 50 us timed steps; the MSI filter calls thread_wakeup(&gFenceEvt) whenever it drained an EOP IV. Only used
 // while debug.phxirq and debug.phxeopirq are on and no storm was seen; otherwise the timed steps stay.
-static int gWaitIrq = 0, gWaitIrqDlUs = 2000;
+static int gWaitIrq = 0, gWaitIrqDlUs = 16000;
 SYSCTL_INT(_debug, OID_AUTO, phxwait_irq_dl_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitIrqDlUs, 0, "IRQ wait: microseconds per sleep before re-checking the fence (b65)");
-static volatile SInt32 gFenceEvt;
-static volatile uint64_t gIrqEopAbs;   // when the filter last drained an EOP IV
-static volatile SInt64 gWiSleeps, gWiIrqWakes, gWiDeadline, gWiMissed, gWiSelf, gWiLatNs, gWiLatMax;
+static volatile SInt32 gFenceEvt, gVcnFenceEvt;
+static volatile uint64_t gIrqEopAbs, gIrqVcnAbs;   // when the filter last drained an EOP or VCN0 IV
+static volatile SInt64 gWiSleeps, gWiIrqWakes, gWiVcnWakes, gWiDeadline, gWiMissed, gWiSelf, gWiLatNs, gWiLatMax;
 // b64: the filter stamps each EOP IV's seq (src_data[0] = the fence low dword) into a small table; a WAITSEQ that slept
 // looks up its target and adds (return time - stamp) to a histogram for its mode (0 = timed steps, 1 = IRQ wait)
 static constexpr unsigned kEopArrN = 1024;
@@ -346,10 +346,10 @@ static void phxLatNote(unsigned m, uint32_t target, uint64_t nowAbs) {
 SYSCTL_INT(_debug, OID_AUTO, phxwait_irq, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitIrq, 0, "1 = WAITSEQ sleeps until the EOP interrupt (needs debug.phxirq and debug.phxeopirq), 2 ms deadline");
 static int phxWaitStatSysctl SYSCTL_HANDLER_ARGS {
     char b[384];
-    const int len = snprintf(b, sizeof b, "wait_irq %d (active %d); sleeps %lld irq wakes %lld deadline wakes %lld (fence already done %lld) self wakes %lld; filter->waiter latency avg %lld ns max %lld ns",
+    const int len = snprintf(b, sizeof b, "wait_irq %d (active %d); sleeps %lld irq wakes %lld vcn wakes %lld deadline wakes %lld (fence already done %lld) self wakes %lld; filter->waiter latency avg %lld ns max %lld ns",
                              gWaitIrq, gWaitIrq && gIrqOn && gEopIrq && !gIrqStorm, (long long)gWiSleeps, (long long)gWiIrqWakes,
-                             (long long)gWiDeadline, (long long)gWiMissed, (long long)gWiSelf,
-                             gWiIrqWakes ? (long long)(gWiLatNs / gWiIrqWakes) : 0ll, (long long)gWiLatMax);
+                             (long long)gWiVcnWakes, (long long)gWiDeadline, (long long)gWiMissed, (long long)gWiSelf,
+                             (gWiIrqWakes + gWiVcnWakes) ? (long long)(gWiLatNs / (gWiIrqWakes + gWiVcnWakes)) : 0ll, (long long)gWiLatMax);
     if (req->newptr)
         return EPERM;
     return SYSCTL_OUT(req, b, static_cast<size_t>(len) + 1);
@@ -363,8 +363,8 @@ static IOReturn phxIhPowerHandler(void *, void *, UInt32 type, IOService *, void
 // b55: debug.phxwait_spin_us / debug.phxwait_step_us: how long WAITSEQ spins before it sleeps, and each sleep step
 // (a same-boot A/B of b54's sleeping wait; spin >= the timeout = b53's behaviour, spinning for the whole wait)
 static int gWaitSpinUs = 20, gWaitStepUs = 50;
-// b72: debug.phxwait_scoped (default 0 = b71 behaviour): WAITSEQ waits only on the client's own queues
-static int gWaitScoped = 0;
+// b72/b176: debug.phxwait_scoped (default 1): WAITSEQ waits only on the client's own queues
+static int gWaitScoped = 1;
 static SInt64 gWsWaits, gWsEarly;   // scoped waits; of those, ended while the global minimum was still behind
 SYSCTL_INT(_debug, OID_AUTO, phxwait_scoped, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitScoped, 0, "1 = WAITSEQ ends when the client's own queues retired its target (b72)");
 static int phxWaitScopedStat SYSCTL_HANDLER_ARGS {

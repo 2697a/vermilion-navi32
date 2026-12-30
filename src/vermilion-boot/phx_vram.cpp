@@ -12,7 +12,7 @@
 
 static int gBoVram = 0;                 // 0 off, 1 allow-list (gBoVramProc), 2 all non-WindowServer except gBoVramDeny
 static char gBoVramProc[128] = "";      // mode 1: comma-separated process allow-list (proc_selfname)
-static char gBoVramDeny[128] = "";      // mode 2: comma-separated process deny-list (proc_selfname)
+static char gBoVramDeny[128] = "Discord,Discord Helper,Discord Helper (GPU)"; // mode 2: comma-separated process deny-list (proc_selfname)
 static int gBoVramMinKb = 128;          // mode 2: minimum BO size in KiB for VRAM placement (0 = no floor)
 static int gBoBarProcMb = 256;          // mode 2: per-client BAR0 CPU-visible VRAM cap in MiB (0 = pool total)
 static int gBoVramBarCpuZero = 0;       // 0 = GPU CP DMA clear (fast ~0.4 ms), 1 = optional WC CPU bzero for BAR0 BOs
@@ -197,7 +197,7 @@ IOReturn PhxBringup::vramFill(uint64_t off, uint64_t bytes, uint32_t value, uint
             } else if (gWaitIrq && gIrqOn && gEopIrq && !gIrqStorm) {
                 event_t ev = reinterpret_cast<event_t>(const_cast<SInt32 *>(&gFenceEvt));
                 uint64_t d;
-                clock_interval_to_deadline(gWaitIrqDlUs > 0 ? static_cast<uint32_t>(gWaitIrqDlUs) : 2000u, kMicrosecondScale, &d);
+                clock_interval_to_deadline(gWaitIrqDlUs > 0 ? static_cast<uint32_t>(gWaitIrqDlUs) : 16000u, kMicrosecondScale, &d);
                 assert_wait_deadline(ev, THREAD_UNINT, d);
                 if (!q.ready || queueFence(q) >= seq)
                     thread_wakeup(ev);

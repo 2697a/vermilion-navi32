@@ -107,7 +107,8 @@ inline bool parseSmuMetrics(const uint32_t w[kSmuMetricsDwords], phx_gpu_stats &
     if (!counter || tEdge == 0xFFFFu || tEdge > 150u)
         return false;
     out.smu_valid = 1;
-    out.gfx_clk_mhz = w[0];
+    const uint16_t avgGfx = rd16(56);
+    out.gfx_clk_mhz = (avgGfx > 0 && avgGfx < 4500u) ? avgGfx : w[0];
     out.soc_clk_mhz = w[1];
     out.uclk_mhz = w[2];
     out.fclk_mhz = w[3];

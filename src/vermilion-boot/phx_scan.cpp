@@ -9,19 +9,39 @@ IOReturn PhxBringup::vmMapVram(uint32_t handle, uint64_t va, uint64_t vramOff, u
     if (!vmCtx(handle))
         return kIOReturnNotReady;
     VmCtx &c = vm[handle - 1];
-    IOReturn r = kIOReturnSuccess;
-    IOLockLock(gpuLock);
-    PhxVmEnv e = vmEnv();   // b53 walk + b48 undo, phxvm::map (b77)
-    bool noPage = false;
+    static constexpr uint64_t kVramMapSlice = 2ull << 20;   // 2 MiB per gpuLock slice
     const uint64_t base = fbPhys + vramOff;
-    if (phxvm::map(e, c, va, size, [&](uint64_t p) -> uint64_t { return ((base + p) & kPtAddrMask) | 0x71ull; }, &noPage) < size) {
-        r = kIOReturnNoMemory;
-        OSIncrementAtomic(&gVmMapFails);
+    for (uint64_t mapped = 0; mapped < size;) {
+        const uint64_t chunk = size - mapped > kVramMapSlice ? kVramMapSlice : (size - mapped);
+        const bool isLast = mapped + chunk >= size;
+        IOLockLock(gpuLock);
+        PhxVmEnv e = vmEnv();   // b53 walk + b48 undo, phxvm::map (b77)
+        bool noPage = false;
+        if (phxvm::map(e, c, va + mapped, chunk,
+                       [&](uint64_t p) -> uint64_t { return ((base + mapped + p) & kPtAddrMask) | 0x71ull; },
+                       &noPage) < chunk) {
+            if (mapped)
+                phxvm::undo(e, c, va, mapped);
+            OSIncrementAtomic(&gVmMapFails);
+            if (c.hw) {
+                vmFlushTlb(c.hw);
+                vmTlbDirty[handle - 1] = false;
+            }
+            IOLockUnlock(gpuLock);
+            return kIOReturnNoMemory;
+        }
+        mapped += chunk;
+        if (isLast && c.hw) {
+            if (gVmLazyFlush)
+                vmTlbDirty[handle - 1] = true;
+            else {
+                vmFlushTlb(c.hw);
+                vmTlbDirty[handle - 1] = false;
+            }
+        }
+        IOLockUnlock(gpuLock);
     }
-    if (c.hw)
-        vmFlushTlb(c.hw);
-    IOLockUnlock(gpuLock);
-    return r;
+    return kIOReturnSuccess;
 }
 
 // ---- scanout (selectors 9..14) ----------------------------------------------------------------------------------

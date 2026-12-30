@@ -27,6 +27,11 @@ static int gScanOn = 0;
 SYSCTL_INT(_debug, OID_AUTO, phxscan, CTLFLAG_RW | CTLFLAG_LOCKED, &gScanOn, 0,
            "1 = scanout selectors 9..14 (GPU-written VRAM slots flipped on HUBP0) allowed, 0 = refused and any held plane restored");
 static volatile UInt32 gSysctlUp;
+// b177: latched in PhxBringup::start() (before PhxFBSquatter probes) from read-only BAR0 length
+// and PSP C2PMSG_81 (0x16091 == 0 on cold power-on, non-zero on warm reboot where sOS stayed live).
+static bool gPhxColdReset = false;
+static bool gPhxBar1g = false;
+static bool gPhxBringupUp = false;
 // b82: the BIF indirect window (BAR5 dwords 0 MM_INDEX, 1 MM_DATA, 6 MM_INDEX_HI) is one shared index pair: every
 // access to those dwords (phx_pipe2.cpp mmIdxRead/Write, ReadRegs, WriteReg) holds this lock with interrupts off.
 // Allocated with the sysctls (newUserClient); until then the indirect path refuses.
@@ -50,12 +55,20 @@ static char gBoLastFail[224];
 // once the GPU retired every submission emitted before the detach and the TLB invalidation after it was acknowledged;
 // 2 = 1 + each reused table is checked to be all zero over BAR0. Live-switchable; back to 0 stops new detaches and
 // reuses (parked tables then wait for the context's end). Host-tested.
-static int gPtReclaim = 0;
+static int gPtReclaim = 1;
 SYSCTL_INT(_debug, OID_AUTO, phxpt_reclaim, CTLFLAG_RW | CTLFLAG_LOCKED, &gPtReclaim, 0,
            "B-14 empty leaf page-table reclaim: 0 off (b76), 1 detach + reuse after retire and TLB ack, 2 = 1 + zero check on reuse");
 static int gPtKeep = 64;
 SYSCTL_INT(_debug, OID_AUTO, phxpt_keep, CTLFLAG_RW | CTLFLAG_LOCKED, &gPtKeep, 0,
            "B-14: empty leaf page tables a context keeps attached before debug.phxpt_reclaim detaches the oldest");
+// b179: page tables live in BAR0 UC MMIO (flushed by mfence + hdpFlush before TLB inv); per-64B clflush stalls PCIe writes.
+static int gVmPtClflush = 0;
+SYSCTL_INT(_debug, OID_AUTO, phxvm_pt_clflush, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmPtClflush, 0,
+           "b179: 0 skip redundant clflush on BAR0 MMIO page-table writes (default), 1 legacy clflush per 64B line");
+// b179: defer vmMap/vmMapVram TLB invalidation until vmBind (GFX/Compute/VCN submit) or vmUnmap so bursts coalesce to 1 flush.
+static int gVmLazyFlush = 1;
+SYSCTL_INT(_debug, OID_AUTO, phxvm_lazy_flush, CTLFLAG_RW | CTLFLAG_LOCKED, &gVmLazyFlush, 0,
+           "b179: 1 coalesce vmMap/vmMapVram TLB flushes onto next vmBind submit (default), 0 flush per map");
 // phxvm::Ev counters: cap, pool full, fresh leaves, reclaimed, reused, cancelled (no TLB ack), dirty, drift, no PDE
 static volatile SInt32 gPtEv[phxvm::EvCount];
 class PhxBringup;

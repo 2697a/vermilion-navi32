@@ -262,8 +262,8 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_latch_us, CTLFLAG_RD | CTLFLAG_LOCKED, 
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_flip_latch_line, CTLFLAG_RD | CTLFLAG_LOCKED, &gFlipLatchLine, "the last test flip: OTG0 line when the latch was seen");
 extern struct sysctl_oid sysctl__debug_phxfb0_modes;   // navi32: defined below with its handler
 // b163: opt-in HUBP0 hardware cursor on head 0 (default 0 = software cursor; boot-arg phxcursor=1 or root sysctl)
-static int gPhxCursor = 0;
-static int gPhxCursorScale = 0;   // 0 = 1:1 passthrough, 1 = scale by phys/desk (HiDPI), 2 = scale by phys/(desk/2)
+static int gPhxCursor = 1;
+static int gPhxCursorScale = 1;   // 0 = 1:1 passthrough, 1 = scale by phys/desk (HiDPI), 2 = scale by phys/(desk/2)
 static struct {
     volatile int on, rot, angle;
     volatile uint32_t deskW, deskH, physW, physH, rawW, rawH, outW, outH;
@@ -1925,8 +1925,8 @@ bool PhxAMDFB::start(IOService *provider)
     phxRotInstall();
     phxRotPublish(this, 0);   // rot10: head 0's IOFBProbeOptions from start (the gate is on by default; startHead does head 1)
     if (!gAliasSysctl) { for (auto *o : kFbOids) sysctl_register_oid(o); gAliasSysctl = true; }
-    { uint32_t cv = 0; if (PE_parse_boot_argn("phxcursor", &cv, sizeof cv) && cv != 0) gPhxCursor = 1; }
-    { uint32_t cs = 0; if (PE_parse_boot_argn("phxcursor_scale", &cs, sizeof cs) && cs <= 2) gPhxCursorScale = static_cast<int>(cs); }
+    { uint32_t cv = 1; if (PE_parse_boot_argn("phxcursor", &cv, sizeof cv)) gPhxCursor = cv != 0 ? 1 : 0; }
+    { uint32_t cs = 1; if (PE_parse_boot_argn("phxcursor_scale", &cs, sizeof cs) && cs <= 2) gPhxCursorScale = static_cast<int>(cs); }
     fCursorSvc = copyBringup("phx-cursor-fn");
     phxHp0Install();   // hot-plug hp0: sysctls only; the poll starts with debug.phxhotplug0 >= 1 (default 0)
     PFBLOG("panel published: %ux%u row %u at 0x%llx (vbl timer %s)", fWidth, fHeight, fRowBytes,

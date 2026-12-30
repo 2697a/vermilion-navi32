@@ -53,7 +53,7 @@ IOReturn PhxBringup::ihEnable() {
     }
     gIhRptr = 0;
     bzero(gIhKey, sizeof gIhKey); bzero(gIhCnt, sizeof gIhCnt); bzero(gIhLast, sizeof gIhLast);
-    gIhIvs = gIhEop = gIhOther = gIhOverflow = 0;
+    gIhIvs = gIhEop = gIhVcn = gIhOther = gIhOverflow = 0;
     wreg(0x1120, rreg(0x1120) | 1);                  // RB_ENABLE, still no ENABLE_INTR (polled)
     wreg(0x306A, rreg(0x306A) | 1u << 26);           // CP_INT_CNTL_RING0 TIME_STAMP (gfx EOP)
     wreg(0x3085, rreg(0x3085) | 1u << 26);           // CP_ME1_PIPE0_INT_CNTL TIME_STAMP (compute EOP)
@@ -95,9 +95,9 @@ int PhxBringup::ihStat(char *b, size_t n) {
     IOSimpleLockUnlockEnableInterrupt(gIhSpin, is);
     const uint8_t *ring = gIhRing;
     const uint32_t wbw = *reinterpret_cast<const volatile uint32_t *>(ring + kIhRingBytes), mw = rreg(0x1124);
-    int o = snprintf(b, n, "IH on %s 0x%llx IH_RB_CNTL 0x%08x wptr wb 0x%x mmio 0x%x rptr 0x%x status 0x%08x rb_status 0x%08x; IVs %lld eop %lld other %lld overflow %lld; CP_INT_CNTL_RING0 0x%08x ME1_PIPE0 0x%08x eopirq %d; last IV %08x %08x %08x %08x %08x %08x %08x %08x; by client:src",
+    int o = snprintf(b, n, "IH on %s 0x%llx IH_RB_CNTL 0x%08x wptr wb 0x%x mmio 0x%x rptr 0x%x status 0x%08x rb_status 0x%08x; IVs %lld eop %lld vcn %lld other %lld overflow %lld; CP_INT_CNTL_RING0 0x%08x ME1_PIPE0 0x%08x eopirq %d; last IV %08x %08x %08x %08x %08x %08x %08x %08x; by client:src",
                      gIhBuf ? "sysmem" : "vram", gIhPa, rreg(0x1120), wbw, mw, gIhRptr, rreg(0x1162), rreg(0x1174), (long long)gIhIvs, (long long)gIhEop,
-                     (long long)gIhOther, (long long)gIhOverflow, rreg(0x306A), rreg(0x3085), gEopIrq,
+                     (long long)gIhVcn, (long long)gIhOther, (long long)gIhOverflow, rreg(0x306A), rreg(0x3085), gEopIrq,
                      gIhLast[0], gIhLast[1], gIhLast[2], gIhLast[3], gIhLast[4], gIhLast[5], gIhLast[6], gIhLast[7]);
     for (unsigned k = 0; k < 16 && gIhCnt[k] && o > 0 && static_cast<size_t>(o) < n; k++)
         o += snprintf(b + o, n - static_cast<size_t>(o), " %02x:%02x=%u", gIhKey[k] >> 8, gIhKey[k] & 0xFF, gIhCnt[k]);
@@ -130,6 +130,8 @@ uint32_t PhxBringup::ihDrain() {
                 gIhLastSeq = iv[4];
                 gEopArrAbs[iv[4] & (kEopArrN - 1)] = mach_absolute_time();
                 gEopArrSeq[iv[4] & (kEopArrN - 1)] = iv[4];
+            } else if (client == 0x10 && src == 0x77) {
+                gIhVcn++;
             } else
                 gIhOther++;
             for (unsigned k = 0; k < 16; k++)
@@ -192,13 +194,18 @@ void PhxBringup::irqDisable() {
 void PhxBringup::irqFilter() {
     OSIncrementAtomic64(&gIrqMsi);
     IOSimpleLockLock(gIhSpin);
-    const SInt64 eop0 = gIhEop;
+    const SInt64 eop0 = gIhEop, vcn0 = gIhVcn;
     const uint32_t n = gIhOn ? ihDrain() : 0;
     const bool eop = gIhEop != eop0;
+    const bool vcn = gIhVcn != vcn0;
     IOSimpleLockUnlock(gIhSpin);
     if (eop) {
         gIrqEopAbs = mach_absolute_time();
         thread_wakeup(reinterpret_cast<event_t>(const_cast<SInt32 *>(&gFenceEvt)));
+    }
+    if (vcn) {
+        gIrqVcnAbs = mach_absolute_time();
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<SInt32 *>(&gVcnFenceEvt)));
     }
     if (!n)
         OSIncrementAtomic64(&gIrqSpurious);
